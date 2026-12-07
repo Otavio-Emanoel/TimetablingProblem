@@ -134,6 +134,74 @@ class BackupAndAuditTests {
     }
 
     @Test
+    void backupRejectsBrokenReferencesAndDuplicateSlotsWhilePreservingLockedRoundtrip() throws Exception {
+        professorController.create(new ProfessorController.ProfessorRequest("Prof. Guardado"));
+
+        // Referência a professor inexistente na demanda deve falhar com 400 sem limpar o banco
+        String unknownProfBackup = """
+            {
+              "professors": ["Prof. A"],
+              "classGroups": [{"name": "1A", "shiftType": "REGULAR"}],
+              "timeslots": [{"dayOfWeek": 1, "startTime": "08:00", "endTime": "08:50", "shiftType": "REGULAR"}],
+              "subjects": [{"name": "Matemática", "classGroupName": "1A"}],
+              "demands": [{"subjectName": "Matemática", "classGroupName": "1A", "professors": ["Prof. Fantasma"], "quantityPerWeek": 2, "allowDoubleLesson": false}]
+            }
+            """;
+        mockMvc.perform(post("/api/backup")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(unknownProfBackup))
+            .andExpect(status().isBadRequest());
+
+        assertThat(summaryController.summary().professors()).isEqualTo(1);
+
+        // Entrada duplicada no mesmo horário para a mesma turma deve falhar com 400
+        String duplicateSlotEntryBackup = """
+            {
+              "professors": ["Prof. A"],
+              "classGroups": [{"name": "1A", "shiftType": "REGULAR"}],
+              "timeslots": [{"dayOfWeek": 1, "startTime": "08:00", "endTime": "08:50", "shiftType": "REGULAR"}],
+              "subjects": [
+                {"name": "Matemática", "classGroupName": "1A"},
+                {"name": "Português", "classGroupName": "1A"}
+              ],
+              "scheduleEntries": [
+                {"classGroupName": "1A", "subjectName": "Matemática", "dayOfWeek": 1, "startTime": "08:00", "endTime": "08:50", "shiftType": "REGULAR", "professors": ["Prof. A"], "locked": true},
+                {"classGroupName": "1A", "subjectName": "Português", "dayOfWeek": 1, "startTime": "08:00", "endTime": "08:50", "shiftType": "REGULAR", "professors": ["Prof. A"], "locked": false}
+              ]
+            }
+            """;
+        mockMvc.perform(post("/api/backup")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(duplicateSlotEntryBackup))
+            .andExpect(status().isBadRequest());
+
+        assertThat(summaryController.summary().professors()).isEqualTo(1);
+
+        // Backup válido com locked=true deve restaurar e preservar flag locked
+        String validLockedBackup = """
+            {
+              "professors": ["Prof. A"],
+              "classGroups": [{"name": "1A", "shiftType": "REGULAR"}],
+              "timeslots": [{"dayOfWeek": 1, "startTime": "08:00", "endTime": "08:50", "shiftType": "REGULAR"}],
+              "subjects": [{"name": "Matemática", "classGroupName": "1A"}],
+              "demands": [{"subjectName": "Matemática", "classGroupName": "1A", "professors": ["Prof. A"], "quantityPerWeek": 1, "allowDoubleLesson": false}],
+              "scheduleEntries": [
+                {"classGroupName": "1A", "subjectName": "Matemática", "dayOfWeek": 1, "startTime": "08:00", "endTime": "08:50", "shiftType": "REGULAR", "professors": ["Prof. A"], "locked": true}
+              ]
+            }
+            """;
+        mockMvc.perform(post("/api/backup")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(validLockedBackup))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.scheduleEntries").value(1));
+
+        mockMvc.perform(get("/api/backup"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.scheduleEntries[0].locked").value(true));
+    }
+
+    @Test
     void auditCalculatesLunchNonWindowGapIdleWindowMissingDemandAndConflicts() {
         timeslotController.createDefaultEtecSchedule();
         Professor prof = professorController.create(new ProfessorController.ProfessorRequest("Prof. Auditoria"));

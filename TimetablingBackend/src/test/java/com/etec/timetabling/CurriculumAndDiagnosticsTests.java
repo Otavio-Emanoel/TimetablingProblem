@@ -135,6 +135,27 @@ class CurriculumAndDiagnosticsTests {
     }
 
     @Test
+    void diagnosticReportsProfessorlessDemandAsCriticalError() throws Exception {
+        ClassGroup cg = postJson("/api/class-groups",
+            new ClassGroupRequest("1SEM", ShiftType.REGULAR), ClassGroup.class);
+        Subject subj = postJson("/api/subjects",
+            new SubjectRequest("Logica", cg.getId()), Subject.class);
+        postJson("/api/timeslots", new TimeslotPayload(1, "08:00", "08:50", ShiftType.REGULAR), Timeslot.class);
+
+        Demand orphanDemand = new Demand();
+        orphanDemand.setSubject(subj);
+        orphanDemand.setQuantityPerWeek(1);
+        orphanDemand.setAllowDoubleLesson(false);
+        orphanDemand.setProfessors(Set.of());
+        demandRepository.save(orphanDemand);
+
+        mockMvc.perform(get("/api/solver/diagnostico"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.feasible").value(false))
+            .andExpect(jsonPath("$.issues[*].category", hasItem("DEMAND_SETUP")));
+    }
+
+    @Test
     void curriculumCrudHandlesUpdatesConflictsNotFoundAndCascades() throws Exception {
         Professor p1 = postJson("/api/professors", new ProfessorRequest("Ana Paula"), Professor.class);
         Professor p2 = postJson("/api/professors", new ProfessorRequest("Bruno Silva"), Professor.class);

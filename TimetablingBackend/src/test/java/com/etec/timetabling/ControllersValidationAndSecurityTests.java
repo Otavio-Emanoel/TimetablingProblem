@@ -149,4 +149,18 @@ class ControllersValidationAndSecurityTests {
                     """))
             .andExpect(status().isBadRequest());
     }
+
+    @Test
+    void unsupportedMediaTypeReturns415AndHealthIncludesDatabaseStatus() throws Exception {
+        mockMvc.perform(post("/api/professors")
+                .contentType(MediaType.TEXT_PLAIN)
+                .content("Prof Texto"))
+            .andExpect(status().isUnsupportedMediaType())
+            .andExpect(jsonPath("$.status").value(415));
+
+        mockMvc.perform(get("/api/health"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.status").value("ok"))
+            .andExpect(jsonPath("$.database").value("UP"));
+    }
 }

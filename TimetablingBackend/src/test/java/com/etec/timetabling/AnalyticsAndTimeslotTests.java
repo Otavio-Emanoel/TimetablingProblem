@@ -11,6 +11,7 @@ import com.etec.timetabling.domain.Timeslot;
 import com.etec.timetabling.repository.ProfessorRepository;
 import com.etec.timetabling.service.SeedService;
 import com.etec.timetabling.service.SolverService;
+import com.etec.timetabling.service.SubjectAreaTheme;
 import com.etec.timetabling.web.ProfessorPreferenceController;
 import com.etec.timetabling.web.ProfessorUnavailabilityController;
 import com.etec.timetabling.web.SummaryController;
@@ -87,10 +88,22 @@ class AnalyticsAndTimeslotTests {
             .andExpect(jsonPath("$[0].demandedLessons").isNumber())
             .andExpect(jsonPath("$[0].loadStatus").isNotEmpty());
 
-        mockMvc.perform(get("/api/analytics/subjects/themes"))
+        MvcResult themesRes = mockMvc.perform(get("/api/analytics/subjects/themes"))
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.length()").value(8))
-            .andExpect(jsonPath("$[0].weeklyLessons").isNumber());
+            .andExpect(jsonPath("$[0].weeklyLessons").isNumber())
+            .andReturn();
+
+        var themesTree = new ObjectMapper().readTree(themesRes.getResponse().getContentAsString());
+        for (int i = 0; i < themesTree.size() - 1; i++) {
+            int currentLessons = themesTree.get(i).get("weeklyLessons").asInt();
+            int nextLessons = themesTree.get(i + 1).get("weeklyLessons").asInt();
+            assertThat(currentLessons).isGreaterThanOrEqualTo(nextLessons);
+        }
+
+        assertThat(SubjectAreaTheme.classify("Projeto de Espaços Efêmeros")).isEqualTo(SubjectAreaTheme.ARTES);
+        assertThat(SubjectAreaTheme.classify("História do Mobiliário")).isEqualTo(SubjectAreaTheme.ARTES);
+        assertThat(SubjectAreaTheme.classify("Projetos de TI e Comunicação")).isEqualTo(SubjectAreaTheme.TECNOLOGIA);
 
         mockMvc.perform(get("/api/analytics/availability-matrix"))
             .andExpect(status().isOk())
