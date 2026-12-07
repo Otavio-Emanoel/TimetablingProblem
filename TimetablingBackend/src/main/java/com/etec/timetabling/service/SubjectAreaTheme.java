@@ -82,6 +82,11 @@ public enum SubjectAreaTheme {
         new Color(226, 232, 240)
     );
 
+    private static final List<String> TECNOLOGIA_PRIORITY_KEYWORDS = List.of(
+        "projetos de ti", "tecnologia da informação", "tecnologia da informacao",
+        "desenvolvimento de sistemas", "banco de dados", "algoritmos",
+        "redes de computadores", "programação", "programacao"
+    );
     private static final List<String> LINGUAGENS_KEYWORDS = List.of(
         "portug", "ingl", "literat", "comunica", "linguagens", "lpc", "lpl", "redacao", "redação"
     );
@@ -100,7 +105,7 @@ public enum SubjectAreaTheme {
     private static final List<String> ARTES_KEYWORDS = List.of(
         "arte", "design", "visual", "game art", "animação", "animacao",
         "modelagem", "ilustração", "ilustracao", "mobiliário", "mobiliario",
-        "projetiva", "espafos", "espaços", "espacos", "efêmeros", "efemeros"
+        "projetiva", "espaços", "espacos", "efêmeros", "efemeros"
     );
     private static final List<String> GESTAO_KEYWORDS = List.of(
         "tcc", "planejamento", "administra", "rotinas", "custos", "modelos",
@@ -163,23 +168,26 @@ public enum SubjectAreaTheme {
             return VAGO;
         }
         String normalized = subjectName.toLowerCase(Locale.ROOT);
+        if (containsAny(normalized, TECNOLOGIA_PRIORITY_KEYWORDS)) {
+            return TECNOLOGIA;
+        }
+        if (containsAny(normalized, EDUCACAO_FISICA_KEYWORDS)) {
+            return EDUCACAO_FISICA;
+        }
+        if (containsAny(normalized, ARTES_KEYWORDS)) {
+            return ARTES;
+        }
         if (containsAny(normalized, LINGUAGENS_KEYWORDS)) {
             return LINGUAGENS;
         }
         if (containsAny(normalized, MATEMATICA_KEYWORDS)) {
             return MATEMATICA;
         }
-        if (containsAny(normalized, EDUCACAO_FISICA_KEYWORDS)) {
-            return EDUCACAO_FISICA;
-        }
         if (containsAny(normalized, NATUREZA_KEYWORDS)) {
             return NATUREZA;
         }
         if (containsAny(normalized, HUMANAS_KEYWORDS)) {
             return HUMANAS;
-        }
-        if (containsAny(normalized, ARTES_KEYWORDS)) {
-            return ARTES;
         }
         if (containsAny(normalized, GESTAO_KEYWORDS)) {
             return GESTAO;

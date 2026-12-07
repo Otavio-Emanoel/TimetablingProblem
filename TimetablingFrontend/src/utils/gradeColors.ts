@@ -1,6 +1,6 @@
 /**
  * Paleta e temas de cores por área de conhecimento para a Grade Horária da ETEC.
- * Usado tanto para a interface web (classes Tailwind) quanto para a exportação de PDF (RGB).
+ * Usado pela interface web (classes Tailwind e indicadores RGB).
  */
 
 export interface ColorTheme {
@@ -11,7 +11,7 @@ export interface ColorTheme {
   textClass: string;
   badgeClass: string;
   subtextClass: string;
-  // Valores RGB para jsPDF / autoTable
+  // Valores RGB para badges e indicadores visuais
   pdfFill: [number, number, number];
   pdfText: [number, number, number];
   pdfSubtext: [number, number, number];
@@ -139,26 +139,19 @@ export function getSubjectTheme(subjectName?: string): ColorTheme {
 
   const n = subjectName.toLowerCase();
 
-  // Linguagens
+  // Tecnologia explícita (evita colisão com "comunicação" em "Projetos de TI e Comunicação")
   if (
-    n.includes("portug") ||
-    n.includes("ingl") ||
-    n.includes("literat") ||
-    n.includes("comunica") ||
-    n.includes("linguagens") ||
-    n.includes("lpc") ||
-    n.includes("lpl")
+    n.includes("projetos de ti") ||
+    n.includes("tecnologia da informação") ||
+    n.includes("tecnologia da informacao") ||
+    n.includes("desenvolvimento de sistemas") ||
+    n.includes("banco de dados") ||
+    n.includes("algoritmos") ||
+    n.includes("redes de computadores") ||
+    n.includes("programação") ||
+    n.includes("programacao")
   ) {
-    return THEMES.linguagens;
-  }
-
-  // Matemática
-  if (
-    n.includes("matem") ||
-    n.includes("cálculo") ||
-    n.includes("eamt")
-  ) {
-    return THEMES.matematica;
+    return THEMES.tecnologia;
   }
 
   // Educação Física / Ergonomia (antes de Natureza para não colidir com "física")
@@ -172,10 +165,59 @@ export function getSubjectTheme(subjectName?: string): ColorTheme {
     return THEMES.educacaoFisica;
   }
 
+  // Artes e Design (antes de Humanas para não colidir com "História do Mobiliário")
+  if (
+    n.includes("arte") ||
+    n.includes("design") ||
+    n.includes("visual") ||
+    n.includes("game art") ||
+    n.includes("animação") ||
+    n.includes("animacao") ||
+    n.includes("modelagem") ||
+    n.includes("ilustração") ||
+    n.includes("ilustracao") ||
+    n.includes("mobiliário") ||
+    n.includes("mobiliario") ||
+    n.includes("projetiva") ||
+    n.includes("espaços") ||
+    n.includes("espacos") ||
+    n.includes("efêmeros") ||
+    n.includes("efemeros")
+  ) {
+    return THEMES.artes;
+  }
+
+  // Linguagens
+  if (
+    n.includes("portug") ||
+    n.includes("ingl") ||
+    n.includes("literat") ||
+    n.includes("comunica") ||
+    n.includes("linguagens") ||
+    n.includes("lpc") ||
+    n.includes("lpl") ||
+    n.includes("redacao") ||
+    n.includes("redação")
+  ) {
+    return THEMES.linguagens;
+  }
+
+  // Matemática
+  if (
+    n.includes("matem") ||
+    n.includes("cálculo") ||
+    n.includes("calculo") ||
+    n.includes("eamt")
+  ) {
+    return THEMES.matematica;
+  }
+
   // Ciências da Natureza
   if (
     n.includes("físic") ||
+    n.includes("fisic") ||
     n.includes("químic") ||
+    n.includes("quimic") ||
     n.includes("biol") ||
     n.includes("natureza") ||
     n.includes("eacnt")
@@ -186,6 +228,7 @@ export function getSubjectTheme(subjectName?: string): ColorTheme {
   // Ciências Humanas
   if (
     n.includes("histór") ||
+    n.includes("histor") ||
     n.includes("geogr") ||
     n.includes("filos") ||
     n.includes("sociol") ||
@@ -193,23 +236,6 @@ export function getSubjectTheme(subjectName?: string): ColorTheme {
     n.includes("eachsa")
   ) {
     return THEMES.humanas;
-  }
-
-  // Artes e Design
-  if (
-    n.includes("arte") ||
-    n.includes("design") ||
-    n.includes("visual") ||
-    n.includes("game art") ||
-    n.includes("animação") ||
-    n.includes("modelagem") ||
-    n.includes("ilustração") ||
-    n.includes("mobiliário") ||
-    n.includes("projetiva") ||
-    n.includes("espafos") ||
-    n.includes("efêmeros")
-  ) {
-    return THEMES.artes;
   }
 
   // Gestão, Negócios, Rotinas e TCC

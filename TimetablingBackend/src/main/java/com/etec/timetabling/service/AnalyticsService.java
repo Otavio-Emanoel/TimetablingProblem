@@ -278,7 +278,7 @@ public class AnalyticsService {
                 );
             })
             .sorted(Comparator.comparingInt(ThemeDistributionItem::weeklyLessons).reversed()
-                .thenComparingInt(ThemeDistributionItem::subjectsCount).reversed())
+                .thenComparing(Comparator.comparingInt(ThemeDistributionItem::subjectsCount).reversed()))
             .toList();
     }
 
@@ -289,11 +289,19 @@ public class AnalyticsService {
         List<ProfessorUnavailability> unavailabilities = unavailabilityRepository.findAll();
 
         String[] dayNames = {
-            "Segunda-feira", "Terça-feira", "Quarta-feira", "Quinta-feira", "Sexta-feira"
+            "Segunda-feira", "Terça-feira", "Quarta-feira", "Quinta-feira",
+            "Sexta-feira", "Sábado", "Domingo"
         };
 
+        boolean hasSaturday = timeslots.stream().anyMatch(t -> t.getDayOfWeek() == 6)
+            || entries.stream().anyMatch(e -> e.getTimeslot().getDayOfWeek() == 6);
+        boolean hasSunday = timeslots.stream().anyMatch(t -> t.getDayOfWeek() == 7)
+            || entries.stream().anyMatch(e -> e.getTimeslot().getDayOfWeek() == 7);
+
         List<WeekdayMatrixItem> matrix = new ArrayList<>();
-        for (int day = 1; day <= 5; day++) {
+        for (int day = 1; day <= 7; day++) {
+            if (day == 6 && !hasSaturday) continue;
+            if (day == 7 && !hasSunday) continue;
             final int currentDay = day;
             int regularCount = (int) timeslots.stream()
                 .filter(t -> t.getDayOfWeek() == currentDay && t.getShiftType() == ShiftType.REGULAR)
