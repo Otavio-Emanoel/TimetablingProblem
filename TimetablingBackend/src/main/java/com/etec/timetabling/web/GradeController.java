@@ -6,14 +6,17 @@ import com.etec.timetabling.service.SolverCoordinatorService;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Positive;
 import java.time.LocalTime;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -81,6 +84,36 @@ public class GradeController {
         return gradeAuditService.auditGrades();
     }
 
+    @PostMapping("/entry")
+    @ResponseStatus(HttpStatus.CREATED)
+    public GradeEntryResponse createManualEntry(@Valid @RequestBody CreateGradeEntryRequest request) {
+        assertSolverNotRunning();
+        return gradeService.createManualEntry(request);
+    }
+
+    @PatchMapping("/entry/{id}/lock")
+    public GradeEntryResponse setEntryLocked(
+        @PathVariable Long id,
+        @Valid @RequestBody LockEntryRequest request
+    ) {
+        assertSolverNotRunning();
+        return gradeService.setEntryLocked(id, request.locked());
+    }
+
+    @DeleteMapping("/entry/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void deleteEntry(@PathVariable Long id) {
+        assertSolverNotRunning();
+        gradeService.deleteEntry(id);
+    }
+
+    @DeleteMapping("/turma/{classGroupId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void clearClassGrades(@PathVariable Long classGroupId) {
+        assertSolverNotRunning();
+        gradeService.clearClassGrades(classGroupId);
+    }
+
     @DeleteMapping
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void clearAllGrades() {
@@ -98,11 +131,15 @@ public class GradeController {
     }
 
     public record GradeEntryResponse(
+        Long id,
+        Long subjectId,
+        Long timeslotId,
         int dayOfWeek,
         String startTime,
         String endTime,
         String subject,
-        List<String> professors
+        List<String> professors,
+        boolean locked
     ) {}
 
     public record ClassGradeResponse(
@@ -124,14 +161,30 @@ public class GradeController {
     ) {}
 
     public record ProfessorGradeEntryResponse(
+        Long id,
+        Long subjectId,
+        Long timeslotId,
         int dayOfWeek,
         String startTime,
         String endTime,
         String subject,
         String classGroup,
         String shiftType,
-        List<String> professors
+        List<String> professors,
+        boolean locked
     ) {}
+
+    public record CreateGradeEntryRequest(
+        @NotNull @Positive Long classGroupId,
+        @NotNull @Positive Long subjectId,
+        @NotEmpty Set<@NotNull @Positive Long> professorIds,
+        @Min(1) @Max(7) int dayOfWeek,
+        @NotNull LocalTime startTime,
+        boolean force,
+        boolean locked
+    ) {}
+
+    public record LockEntryRequest(boolean locked) {}
 
     public record ProfessorGradeResponse(
         Long id,

@@ -64,11 +64,15 @@ public class SolverController {
     public List<GradeEntryResponse> getGradeForClass(@PathVariable Long classGroupId) {
         return gradeService.listByClassGroup(classGroupId).stream()
             .map(e -> new GradeEntryResponse(
+                e.id(),
+                e.subjectId(),
+                e.timeslotId(),
                 e.dayOfWeek(),
                 e.startTime(),
                 e.endTime(),
                 e.subject(),
-                e.professors()
+                e.professors(),
+                e.locked()
             ))
             .toList();
     }
@@ -93,10 +97,14 @@ public class SolverController {
     ) {}
 
     public record GradeEntryResponse(
+        Long id,
+        Long subjectId,
+        Long timeslotId,
         int dayOfWeek,
         String startTime,
         String endTime,
         String subject,
-        List<String> professors
+        List<String> professors,
+        boolean locked
     ) {}
 }

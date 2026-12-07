@@ -1,5 +1,6 @@
 package com.etec.timetabling.domain;
 
+import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.FetchType;
 import jakarta.persistence.GeneratedValue;
@@ -57,4 +58,7 @@ public class ScheduleEntry {
         inverseJoinColumns = @JoinColumn(name = "professor_id")
     )
     private Set<Professor> professors = new HashSet<>();
+
+    @Column(nullable = false)
+    private boolean locked = false;
 }

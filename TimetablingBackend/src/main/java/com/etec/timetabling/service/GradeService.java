@@ -6,15 +6,18 @@ import com.etec.timetabling.domain.Professor;
 import com.etec.timetabling.domain.ProfessorUnavailability;
 import com.etec.timetabling.domain.ScheduleEntry;
 import com.etec.timetabling.domain.ShiftType;
+import com.etec.timetabling.domain.Subject;
 import com.etec.timetabling.domain.Timeslot;
 import com.etec.timetabling.repository.ClassGroupRepository;
 import com.etec.timetabling.repository.DemandRepository;
 import com.etec.timetabling.repository.ProfessorRepository;
 import com.etec.timetabling.repository.ProfessorUnavailabilityRepository;
 import com.etec.timetabling.repository.ScheduleEntryRepository;
+import com.etec.timetabling.repository.SubjectRepository;
 import com.etec.timetabling.repository.TimeslotRepository;
 import com.etec.timetabling.web.GradeController.ClassGradeResponse;
 import com.etec.timetabling.web.GradeController.ClassGradeSummaryItem;
+import com.etec.timetabling.web.GradeController.CreateGradeEntryRequest;
 import com.etec.timetabling.web.GradeController.GradeEntryResponse;
 import com.etec.timetabling.web.GradeController.MoveGradeEntryRequest;
 import com.etec.timetabling.web.GradeController.MoveGradeEntryResponse;
@@ -47,6 +50,7 @@ public class GradeService {
     private final TimeslotRepository timeslotRepository;
     private final DemandRepository demandRepository;
     private final ProfessorUnavailabilityRepository unavailabilityRepository;
+    private final SubjectRepository subjectRepository;
 
     public GradeService(
         ScheduleEntryRepository scheduleEntryRepository,
@@ -54,7 +58,8 @@ public class GradeService {
         ClassGroupRepository classGroupRepository,
         TimeslotRepository timeslotRepository,
         DemandRepository demandRepository,
-        ProfessorUnavailabilityRepository unavailabilityRepository
+        ProfessorUnavailabilityRepository unavailabilityRepository,
+        SubjectRepository subjectRepository
     ) {
         this.scheduleEntryRepository = scheduleEntryRepository;
         this.professorRepository = professorRepository;
@@ -62,6 +67,7 @@ public class GradeService {
         this.timeslotRepository = timeslotRepository;
         this.demandRepository = demandRepository;
         this.unavailabilityRepository = unavailabilityRepository;
+        this.subjectRepository = subjectRepository;
     }
 
     private record MoveContext(
@@ -84,23 +90,20 @@ public class GradeService {
 
     @Transactional(readOnly = true)
     public Map<String, ClassGradeResponse> listAllClassGrades() {
-        var allEntries = scheduleEntryRepository.findAll();
-        var grouped = allEntries.stream()
-            .collect(Collectors.groupingBy(ScheduleEntry::getClassGroup));
+        List<ClassGroup> allClasses = classGroupRepository.findAllByOrderByNameAsc();
+        Map<Long, List<ScheduleEntry>> grouped = scheduleEntryRepository.findAll().stream()
+            .collect(Collectors.groupingBy(e -> e.getClassGroup().getId()));
 
         Map<String, ClassGradeResponse> result = new LinkedHashMap<>();
-        grouped.entrySet().stream()
-            .sorted(Comparator.comparing(e -> e.getKey().getName()))
-            .forEach(entry -> {
-                var cg = entry.getKey();
-                var entries = entry.getValue().stream()
-                    .sorted(Comparator.comparing((ScheduleEntry e) -> e.getTimeslot().getDayOfWeek())
-                        .thenComparing(e -> e.getTimeslot().getStartTime()))
-                    .map(this::toResponse)
-                    .toList();
-                result.put(cg.getName(), new ClassGradeResponse(
-                    cg.getId(), cg.getName(), cg.getShiftType().name(), entries));
-            });
+        for (ClassGroup cg : allClasses) {
+            List<GradeEntryResponse> entries = grouped.getOrDefault(cg.getId(), List.of()).stream()
+                .sorted(Comparator.comparing((ScheduleEntry e) -> e.getTimeslot().getDayOfWeek())
+                    .thenComparing(e -> e.getTimeslot().getStartTime()))
+                .map(this::toResponse)
+                .toList();
+            result.put(cg.getName(), new ClassGradeResponse(
+                cg.getId(), cg.getName(), cg.getShiftType().name(), entries));
+        }
 
         return result;
     }
@@ -203,7 +206,7 @@ public class GradeService {
         if (!request.force()) {
             List<String> conflicts = evaluateMoveConflicts(ctx);
             if (!conflicts.isEmpty()) {
-                throw new ResponseStatusException(HttpStatus.CONFLICT, conflicts.get(0));
+                throw new ResponseStatusException(HttpStatus.CONFLICT, String.join("; ", conflicts));
             }
         }
 
@@ -212,14 +215,18 @@ public class GradeService {
         if (ctx.targetEntry() != null) {
             var sourceSubject = ctx.sourceEntry().getSubject();
             Set<Professor> sourceProfs = new HashSet<>(ctx.sourceEntry().getProfessors());
+            boolean sourceLocked = ctx.sourceEntry().isLocked();
             var targetSubject = ctx.targetEntry().getSubject();
             Set<Professor> targetProfs = new HashSet<>(ctx.targetEntry().getProfessors());
+            boolean targetLocked = ctx.targetEntry().isLocked();
 
             // Troca conteúdo entre os dois slots sem violar a constraint única (class_group_id, timeslot_id)
             ctx.sourceEntry().setSubject(targetSubject);
             ctx.sourceEntry().setProfessors(targetProfs);
+            ctx.sourceEntry().setLocked(targetLocked);
             ctx.targetEntry().setSubject(sourceSubject);
             ctx.targetEntry().setProfessors(sourceProfs);
+            ctx.targetEntry().setLocked(sourceLocked);
             scheduleEntryRepository.save(ctx.sourceEntry());
             scheduleEntryRepository.save(ctx.targetEntry());
             swapped = true;
@@ -232,6 +239,83 @@ public class GradeService {
         }
 
         return new MoveGradeEntryResponse(swapped, msg);
+    }
+
+    @Transactional
+    public GradeEntryResponse createManualEntry(CreateGradeEntryRequest request) {
+        ClassGroup classGroup = classGroupRepository.findById(request.classGroupId())
+            .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Turma nao encontrada"));
+        Subject subject = subjectRepository.findById(request.subjectId())
+            .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Materia nao encontrada"));
+        if (!subject.getClassGroup().getId().equals(classGroup.getId())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Materia nao pertence a turma selecionada");
+        }
+
+        List<Professor> professors = professorRepository.findAllById(request.professorIds());
+        if (professors.size() != request.professorIds().size()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Professor nao encontrado");
+        }
+
+        Timeslot slot = timeslotRepository
+            .findByShiftTypeOrderByDayOfWeekAscStartTimeAsc(classGroup.getShiftType())
+            .stream()
+            .filter(t -> t.getDayOfWeek() == request.dayOfWeek() && t.getStartTime().equals(request.startTime()))
+            .findFirst()
+            .orElseThrow(() -> new ResponseStatusException(
+                HttpStatus.NOT_FOUND, "Slot nao encontrado para o turno da turma"));
+
+        if (scheduleEntryRepository.findByClassGroupIdAndTimeslotId(classGroup.getId(), slot.getId()).isPresent()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Este horario da turma ja esta ocupado");
+        }
+
+        ScheduleEntry candidate = new ScheduleEntry();
+        candidate.setClassGroup(classGroup);
+        candidate.setSubject(subject);
+        candidate.setTimeslot(slot);
+        candidate.setProfessors(new HashSet<>(professors));
+        candidate.setLocked(request.locked());
+
+        if (!request.force()) {
+            List<String> conflicts = new ArrayList<>();
+            collectPlacementConflicts(
+                candidate,
+                slot,
+                scheduleEntryRepository.findAll(),
+                unavailabilityRepository.findAll(),
+                -1L,
+                -1L,
+                conflicts
+            );
+            if (!conflicts.isEmpty()) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, String.join("; ", conflicts));
+            }
+        }
+
+        return toResponse(scheduleEntryRepository.save(candidate));
+    }
+
+    @Transactional
+    public GradeEntryResponse setEntryLocked(Long id, boolean locked) {
+        ScheduleEntry entry = scheduleEntryRepository.findById(id)
+            .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Aula na grade nao encontrada"));
+        entry.setLocked(locked);
+        return toResponse(scheduleEntryRepository.save(entry));
+    }
+
+    @Transactional
+    public void deleteEntry(Long id) {
+        if (!scheduleEntryRepository.existsById(id)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Aula na grade nao encontrada");
+        }
+        scheduleEntryRepository.deleteById(id);
+    }
+
+    @Transactional
+    public void clearClassGrades(Long classGroupId) {
+        if (!classGroupRepository.existsById(classGroupId)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Turma nao encontrada");
+        }
+        scheduleEntryRepository.deleteByClassGroupId(classGroupId);
     }
 
     @Transactional
@@ -333,23 +417,31 @@ public class GradeService {
 
     private GradeEntryResponse toResponse(ScheduleEntry entry) {
         return new GradeEntryResponse(
+            entry.getId(),
+            entry.getSubject().getId(),
+            entry.getTimeslot().getId(),
             entry.getTimeslot().getDayOfWeek(),
             entry.getTimeslot().getStartTime().toString(),
             entry.getTimeslot().getEndTime().toString(),
             entry.getSubject().getName(),
-            entry.getProfessors().stream().map(Professor::getName).sorted().toList()
+            entry.getProfessors().stream().map(Professor::getName).sorted().toList(),
+            entry.isLocked()
         );
     }
 
     private ProfessorGradeEntryResponse toProfessorEntryResponse(ScheduleEntry entry) {
         return new ProfessorGradeEntryResponse(
+            entry.getId(),
+            entry.getSubject().getId(),
+            entry.getTimeslot().getId(),
             entry.getTimeslot().getDayOfWeek(),
             entry.getTimeslot().getStartTime().toString(),
             entry.getTimeslot().getEndTime().toString(),
             entry.getSubject().getName(),
             entry.getClassGroup().getName(),
             entry.getClassGroup().getShiftType().name(),
-            entry.getProfessors().stream().map(Professor::getName).sorted().toList()
+            entry.getProfessors().stream().map(Professor::getName).sorted().toList(),
+            entry.isLocked()
         );
     }
 }

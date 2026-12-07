@@ -26,5 +26,7 @@ public interface ScheduleEntryRepository extends JpaRepository<ScheduleEntry, Lo
     void deleteByClassGroupIdAndTimeslotShiftTypeNot(Long classGroupId, ShiftType shiftType);
 
     void deleteBySubjectIdAndClassGroupId(Long subjectId, Long classGroupId);
+
+    void deleteByLockedFalse();
 }
 
