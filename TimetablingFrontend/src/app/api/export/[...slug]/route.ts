@@ -4,7 +4,20 @@ import { getApiBaseUrl } from "@/services/api";
 export const dynamic = "force-dynamic";
 
 const ALLOWED_EXPORT_PATH =
-  /^(pdf|csv)\/((turma|professor)\/\d+|todas)$/;
+  /^(pdf|csv)\/((turma|professor)\/\d+|todas)$|^pdf\/professores$/;
+
+function extractUpstreamErrorMessage(rawBody: string): string {
+  const trimmed = rawBody.trim();
+  if (!trimmed) {
+    return "Erro ao gerar arquivo de exportacao";
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as { message?: string; error?: string };
+    return parsed.message || parsed.error || trimmed;
+  } catch {
+    return trimmed;
+  }
+}
 
 /**
  * Proxy server-side para streaming seguro de PDFs e CSVs gerados pelo backend Java.
@@ -29,7 +42,7 @@ export async function GET(
     if (!upstream.ok) {
       const errorText = await upstream.text().catch(() => "");
       return NextResponse.json(
-        { error: errorText || "Erro ao gerar arquivo de exportacao" },
+        { error: extractUpstreamErrorMessage(errorText) },
         { status: upstream.status }
       );
     }
