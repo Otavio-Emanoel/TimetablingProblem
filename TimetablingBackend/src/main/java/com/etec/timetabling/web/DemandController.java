@@ -34,8 +34,16 @@ public class DemandController {
     }
 
     @GetMapping
-    public List<Demand> list(@RequestParam(name = "classGroupId", required = false) Long classGroupId) {
-        return curriculumService.listDemands(classGroupId);
+    public List<Demand> list(
+        @RequestParam(name = "classGroupId", required = false) Long classGroupId,
+        @RequestParam(name = "professorId", required = false) Long professorId
+    ) {
+        return curriculumService.listDemands(classGroupId, professorId);
+    }
+
+    @GetMapping("/{id}")
+    public Demand get(@PathVariable Long id) {
+        return curriculumService.getDemand(id);
     }
 
     @PostMapping

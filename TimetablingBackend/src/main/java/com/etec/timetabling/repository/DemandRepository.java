@@ -9,6 +9,8 @@ public interface DemandRepository extends JpaRepository<Demand, Long> {
 
     List<Demand> findBySubjectId(Long subjectId);
 
+    List<Demand> findByProfessorsId(Long professorId);
+
     boolean existsBySubjectId(Long subjectId);
 
     void deleteBySubjectId(Long subjectId);

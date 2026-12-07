@@ -1,6 +1,7 @@
 package com.etec.timetabling.repository;
 
 import com.etec.timetabling.domain.ScheduleEntry;
+import com.etec.timetabling.domain.ShiftType;
 import java.util.List;
 import java.util.Optional;
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -21,5 +22,9 @@ public interface ScheduleEntryRepository extends JpaRepository<ScheduleEntry, Lo
     void deleteBySubjectId(Long subjectId);
 
     void deleteByTimeslotId(Long timeslotId);
+
+    void deleteByClassGroupIdAndTimeslotShiftTypeNot(Long classGroupId, ShiftType shiftType);
+
+    void deleteBySubjectIdAndClassGroupId(Long subjectId, Long classGroupId);
 }
 

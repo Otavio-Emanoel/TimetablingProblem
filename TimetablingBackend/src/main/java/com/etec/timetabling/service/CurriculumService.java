@@ -5,8 +5,10 @@ import com.etec.timetabling.domain.Demand;
 import com.etec.timetabling.domain.Professor;
 import com.etec.timetabling.domain.ScheduleEntry;
 import com.etec.timetabling.domain.Subject;
+import com.etec.timetabling.repository.AvailabilityRepository;
 import com.etec.timetabling.repository.ClassGroupRepository;
 import com.etec.timetabling.repository.DemandRepository;
+import com.etec.timetabling.repository.LessonRepository;
 import com.etec.timetabling.repository.ProfessorPreferenceRepository;
 import com.etec.timetabling.repository.ProfessorRepository;
 import com.etec.timetabling.repository.ProfessorUnavailabilityRepository;
@@ -39,6 +41,8 @@ public class CurriculumService {
     private final ScheduleEntryRepository scheduleEntryRepository;
     private final ProfessorUnavailabilityRepository unavailabilityRepository;
     private final ProfessorPreferenceRepository preferenceRepository;
+    private final LessonRepository lessonRepository;
+    private final AvailabilityRepository availabilityRepository;
 
     public CurriculumService(
         ProfessorRepository professorRepository,
@@ -47,7 +51,9 @@ public class CurriculumService {
         DemandRepository demandRepository,
         ScheduleEntryRepository scheduleEntryRepository,
         ProfessorUnavailabilityRepository unavailabilityRepository,
-        ProfessorPreferenceRepository preferenceRepository
+        ProfessorPreferenceRepository preferenceRepository,
+        LessonRepository lessonRepository,
+        AvailabilityRepository availabilityRepository
     ) {
         this.professorRepository = professorRepository;
         this.classGroupRepository = classGroupRepository;
@@ -56,6 +62,8 @@ public class CurriculumService {
         this.scheduleEntryRepository = scheduleEntryRepository;
         this.unavailabilityRepository = unavailabilityRepository;
         this.preferenceRepository = preferenceRepository;
+        this.lessonRepository = lessonRepository;
+        this.availabilityRepository = availabilityRepository;
     }
 
     // ====================== PROFESSORS ======================
@@ -100,6 +108,8 @@ public class CurriculumService {
         Professor professor = getProfessor(id);
         unavailabilityRepository.deleteByProfessorId(id);
         preferenceRepository.deleteByProfessorId(id);
+        availabilityRepository.deleteByProfessorId(id);
+        lessonRepository.deleteByTeacherId(id);
 
         List<ScheduleEntry> entries = scheduleEntryRepository.findByProfessorsId(id);
         List<ScheduleEntry> entriesToDelete = new ArrayList<>();
@@ -113,9 +123,9 @@ public class CurriculumService {
             scheduleEntryRepository.deleteAll(entriesToDelete);
         }
 
-        List<Demand> allDemands = demandRepository.findAll();
+        List<Demand> professorDemands = demandRepository.findByProfessorsId(id);
         List<Demand> demandsToDelete = new ArrayList<>();
-        for (Demand demand : allDemands) {
+        for (Demand demand : professorDemands) {
             boolean removed = demand.getProfessors().removeIf(p -> p.getId().equals(id));
             if (removed && demand.getProfessors().isEmpty()) {
                 demandsToDelete.add(demand);
@@ -162,6 +172,9 @@ public class CurriculumService {
             .ifPresent(existing -> {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "Ja existe outra turma com este nome");
             });
+        if (classGroup.getShiftType() != request.shiftType()) {
+            scheduleEntryRepository.deleteByClassGroupIdAndTimeslotShiftTypeNot(id, request.shiftType());
+        }
         classGroup.setName(cleanName);
         classGroup.setShiftType(request.shiftType());
         return classGroupRepository.save(classGroup);
@@ -172,6 +185,7 @@ public class CurriculumService {
         if (!classGroupRepository.existsById(id)) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND);
         }
+        lessonRepository.deleteByClassGroupId(id);
         scheduleEntryRepository.deleteByClassGroupId(id);
         demandRepository.deleteBySubjectClassGroupId(id);
 
@@ -223,6 +237,9 @@ public class CurriculumService {
             .ifPresent(existing -> {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "Materia ja existe nesta turma");
             });
+        if (!subject.getClassGroup().getId().equals(classGroup.getId())) {
+            scheduleEntryRepository.deleteBySubjectIdAndClassGroupId(id, subject.getClassGroup().getId());
+        }
         subject.setName(cleanName);
         subject.setClassGroup(classGroup);
         return subjectRepository.save(subject);
@@ -233,6 +250,7 @@ public class CurriculumService {
         if (!subjectRepository.existsById(id)) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND);
         }
+        lessonRepository.deleteBySubjectId(id);
         scheduleEntryRepository.deleteBySubjectId(id);
         demandRepository.deleteBySubjectId(id);
         preferenceRepository.deleteBySubjectId(id);
@@ -243,10 +261,29 @@ public class CurriculumService {
 
     @Transactional(readOnly = true)
     public List<Demand> listDemands(Long classGroupId) {
-        if (classGroupId == null) {
-            return demandRepository.findAll();
+        return listDemands(classGroupId, null);
+    }
+
+    @Transactional(readOnly = true)
+    public List<Demand> listDemands(Long classGroupId, Long professorId) {
+        if (classGroupId != null && professorId != null) {
+            return demandRepository.findBySubjectClassGroupId(classGroupId).stream()
+                .filter(d -> d.getProfessors().stream().anyMatch(p -> p.getId().equals(professorId)))
+                .toList();
         }
-        return demandRepository.findBySubjectClassGroupId(classGroupId);
+        if (classGroupId != null) {
+            return demandRepository.findBySubjectClassGroupId(classGroupId);
+        }
+        if (professorId != null) {
+            return demandRepository.findByProfessorsId(professorId);
+        }
+        return demandRepository.findAll();
+    }
+
+    @Transactional(readOnly = true)
+    public Demand getDemand(Long id) {
+        return demandRepository.findById(id)
+            .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
     }
 
     @Transactional

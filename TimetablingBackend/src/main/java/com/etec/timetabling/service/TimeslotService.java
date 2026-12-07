@@ -2,6 +2,8 @@ package com.etec.timetabling.service;
 
 import com.etec.timetabling.domain.ShiftType;
 import com.etec.timetabling.domain.Timeslot;
+import com.etec.timetabling.repository.AvailabilityRepository;
+import com.etec.timetabling.repository.LessonRepository;
 import com.etec.timetabling.repository.ScheduleEntryRepository;
 import com.etec.timetabling.repository.TimeslotRepository;
 import com.etec.timetabling.web.TimeslotController.DefaultTimeslotsResponse;
@@ -36,13 +38,19 @@ public class TimeslotService {
 
     private final TimeslotRepository timeslotRepository;
     private final ScheduleEntryRepository scheduleEntryRepository;
+    private final LessonRepository lessonRepository;
+    private final AvailabilityRepository availabilityRepository;
 
     public TimeslotService(
         TimeslotRepository timeslotRepository,
-        ScheduleEntryRepository scheduleEntryRepository
+        ScheduleEntryRepository scheduleEntryRepository,
+        LessonRepository lessonRepository,
+        AvailabilityRepository availabilityRepository
     ) {
         this.timeslotRepository = timeslotRepository;
         this.scheduleEntryRepository = scheduleEntryRepository;
+        this.lessonRepository = lessonRepository;
+        this.availabilityRepository = availabilityRepository;
     }
 
     @Transactional(readOnly = true)
@@ -116,6 +124,8 @@ public class TimeslotService {
         if (!timeslotRepository.existsById(id)) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND);
         }
+        lessonRepository.deleteByTimeslotId(id);
+        availabilityRepository.deleteByTimeslotId(id);
         scheduleEntryRepository.deleteByTimeslotId(id);
         timeslotRepository.deleteById(id);
     }
