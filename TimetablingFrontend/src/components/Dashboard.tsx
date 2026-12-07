@@ -218,6 +218,9 @@ interface DashboardProps {
     unavailability: Unavailability[];
     preferences: ProfessorPreference[];
     initialGrade: GradeEntry[];
+    backendOnline?: boolean;
+    initialTab?: string;
+    initialSelectedClassId?: number | null;
   };
 }
 

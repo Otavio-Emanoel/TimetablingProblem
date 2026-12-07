@@ -1,11 +1,6 @@
 import type { Metadata } from "next";
-import { Fraunces, Space_Grotesk } from "next/font/google";
+import { Space_Grotesk } from "next/font/google";
 import "./globals.css";
-
-const displayFont = Fraunces({
-  variable: "--font-display",
-  subsets: ["latin"],
-});
 
 const bodyFont = Space_Grotesk({
   variable: "--font-body",
@@ -13,8 +8,9 @@ const bodyFont = Space_Grotesk({
 });
 
 export const metadata: Metadata = {
-  title: "ETEC Timetabling MVP",
-  description: "Planejamento de horarios com co-teaching e turnos flexiveis.",
+  title: "EtecFlow — Gestão & Otimização de Grade Horária",
+  description:
+    "Sistema de alocação e otimização de horários escolares da ETEC com co-teaching, turnos sobrepostos, auditoria e exportação PDF/CSV.",
 };
 
 export default function RootLayout({
@@ -24,7 +20,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="pt-BR">
-      <body className={`${displayFont.variable} ${bodyFont.variable} antialiased`}>
+      <body className={`${bodyFont.variable} antialiased`}>
         {children}
       </body>
     </html>
