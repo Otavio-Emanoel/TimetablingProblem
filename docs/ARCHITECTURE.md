@@ -1,6 +1,6 @@
 # Arquitetura do Sistema — EtecFlow (ETEC Timetabling)
 
-O **EtecFlow** é um sistema completo de geração e otimização automatizada de grades horárias escolares (*School Timetabling Problem*), projetado especificamente para resolver a complexidade de turnos sobrepostos (**Ensino Regular** vs. **Ensino Técnico Integrado M-Tec/AMS**), aulas duplas (geminadas), co-teaching (múltiplos professores na mesma disciplina), restrições de indisponibilidade e preferências ponderadas de docentes.
+O **EtecFlow** é um sistema completo de geração e otimização automatizada de grades horárias escolares (*School Timetabling Problem*), projetado especificamente para turnos sobrepostos (**Ensino Regular** vs. **Ensino Técnico Integrado / M-Tec**), aulas geminadas, co-teaching, travamento manual e análise de qualidade.
 
 ---
 
@@ -9,16 +9,18 @@ O **EtecFlow** é um sistema completo de geração e otimização automatizada d
 ```mermaid
 flowchart LR
     subgraph Cliente["Navegador Web"]
-        UI["Painel Administrativo\n(React 19 + Tailwind v4)"]
+        UI["Painel Modular\n(React 19 + Tailwind v4)"]
     end
 
-    subgraph Frontend["TimetablingFrontend (:3000)"]
-        NextSSR["Next.js 16 App Router\n(Server Components & Actions)"]
+    subgraph Frontend["TimetablingFrontend (:3000 Standalone)"]
+        NextSSR["Next.js 16 App Router\n(SSR, Server Actions, /api/export proxy)"]
     end
 
     subgraph Backend["TimetablingBackend (:8080)"]
         REST["Controllers REST\n(/api/*)"]
-        Solver["SolverService\n(Motor Heurístico + Backtracking)"]
+        Coord["SolverCoordinatorService\n(Executor dedicado + Snapshot/Commit TX)"]
+        Solver["SolverService\n(MRV + Backtracking + Repair + Local Search)"]
+        Export["ExportService & Analytics\n(OpenPDF + CSV + Auditoria)"]
         JPA["Spring Data JPA\n(Hibernate)"]
     end
 
@@ -26,17 +28,33 @@ flowchart LR
         PG[("PostgreSQL 15\netec_horarios")]
     end
 
-    UI <-->|"Server Actions / Fetch"| NextSSR
-    NextSSR <-->|"HTTP JSON (/api/*)"| REST
-    REST --> Solver
+    UI <-->|"Server Actions / /api/export"| NextSSR
+    NextSSR <-->|"HTTP JSON & Streams (/api/*)"| REST
+    REST --> Coord
+    Coord --> Solver
+    REST --> Export
     REST --> JPA
-    Solver --> JPA
+    Coord --> JPA
+    Export --> JPA
     JPA <-->|"JDBC"| PG
 ```
 
 ---
 
-## 2. Modelo de Dados (DER)
+## 2. Transações, Concorrência e Integridade
+
+- **Coordenação do Solver (`SolverCoordinatorService`):**
+  1. Abre uma transação **somente leitura** (`TransactionTemplate` read-only) para capturar o snapshot completo de turmas, horários, demandas, indisponibilidades, preferências e aulas travadas (`locked = true`).
+  2. Executa o algoritmo de otimização (`SolverService.solveSnapshot`) fora de qualquer transação de banco, sem manter conexões JDBC presas enquanto itera tentativas e busca local.
+  3. Ao término (ou cancelamento cooperativo), grava a melhor grade de forma **atômica** em uma única transação curta de escrita (`writeTx`).
+  4. Operações concorrentes destrutivas ou mutações durante `RUNNING` são bloqueadas com `409 Conflict`.
+- **Integridade no Banco:**
+  - `ScheduleEntry` possui restrição única `uk_schedule_entry_class_timeslot (class_group_id, timeslot_id)`, impossibilitando dupla alocação para a mesma turma no nível relacional.
+  - `Timeslot` possui índice e chave única `(day_of_week, start_time, end_time, shift_type)`.
+
+---
+
+## 3. Modelo de Dados (DER)
 
 ```mermaid
 erDiagram
@@ -53,7 +71,6 @@ erDiagram
         bigint id PK
         string name
         bigint class_group_id FK
-        boolean double_lesson_allowed
     }
     DEMAND {
         bigint id PK
@@ -63,7 +80,7 @@ erDiagram
     }
     TIMESLOT {
         bigint id PK
-        int day_of_week "1 (Seg) a 5 (Sex)"
+        int day_of_week "1..7"
         time start_time
         time end_time
         string shift_type "REGULAR | INTEGRAL"
@@ -71,7 +88,7 @@ erDiagram
     PROFESSOR_UNAVAILABILITY {
         bigint id PK
         bigint professor_id FK
-        int day_of_week "0 (Todos) ou 1..5"
+        int day_of_week "0 (Todos) ou 1..7"
         time start_time
         time end_time
     }
@@ -79,7 +96,7 @@ erDiagram
         bigint id PK
         bigint professor_id FK
         bigint subject_id FK "Opcional (null = qualquer)"
-        int day_of_week "0 (Qualquer) ou 1..5"
+        int day_of_week "0 (Qualquer) ou 1..7"
         time start_time "Opcional"
         time end_time "Opcional"
         int weight "1 a 10"
@@ -90,11 +107,12 @@ erDiagram
         bigint timeslot_id FK
         bigint class_group_id FK
         bigint subject_id FK
+        boolean locked
     }
 
     CLASS_GROUP ||--o{ SUBJECT : "possui"
     SUBJECT ||--o| DEMAND : "gera"
-    DEMAND }o--o{ PROFESSOR : "demand_professor (co-teaching)"
+    DEMAND }o--o{ PROFESSOR : "demand_professor"
     PROFESSOR ||--o{ PROFESSOR_UNAVAILABILITY : "bloqueia"
     PROFESSOR ||--o{ PROFESSOR_PREFERENCE : "prefere/evita"
     SUBJECT ||--o{ PROFESSOR_PREFERENCE : "referencia"
@@ -106,43 +124,30 @@ erDiagram
 
 ---
 
-## 3. Estrutura de Diretórios
+## 4. Estrutura de Diretórios
 
 ```text
 TimetablingProblem/
-├── docker-compose.yaml          # Orquestração PostgreSQL + Backend + Frontend
-├── README.md                    # Visão geral e guia rápido
-├── docs/                        # Documentação técnica do projeto
-│   ├── ARCHITECTURE.md          # Arquitetura, diagramas e modelo de dados
-│   ├── API.md                   # Referência de endpoints REST
-│   ├── SOLVER.md                # Funcionamento detalhado do algoritmo Solver
-│   ├── DEVELOPMENT.md           # Guia de desenvolvimento, seeds e testes
-│   └── reference/               # Matriz curricular oficial da ETEC e especificação original
-│       ├── curriculum-matrix.txt
-│       └── problem.json
-├── scripts/                     # Scripts de automação e carga de dados (seeds)
-│   ├── start.sh                 # Inicialização completa no Linux/macOS
-│   ├── stop.sh                  # Parada de containers no Linux/macOS
-│   ├── start.ps1 / start.bat    # Inicialização no Windows (PowerShell / CMD)
-│   ├── stop.ps1 / stop.bat      # Parada no Windows (PowerShell / CMD)
-│   ├── seed-simple.js           # Seed reduzido (2 turmas) para testes rápidos
-│   ├── seed.js                  # Seed intermediário (11 turmas)
-│   └── seed_full.js             # Seed completo fiel à matriz curricular oficial (12 turmas, 33 profs)
-├── TimetablingBackend/          # API REST e Solver em Java 21 + Spring Boot 4
-│   ├── pom.xml
-│   └── src/
-│       ├── main/java/com/etec/timetabling/
-│       │   ├── config/          # Configuração de CORS (WebConfig)
-│       │   ├── domain/          # Entidades JPA e Enums
-│       │   ├── repository/      # Interfaces Spring Data JPA
-│       │   ├── service/         # SolverService (Motor de alocação e otimização)
-│       │   └── web/             # Controllers REST
-│       └── test/                # Testes automatizados de integração (JUnit 5 + H2)
-└── TimetablingFrontend/         # Aplicação Web em Next.js 16 + React 19 + TypeScript
-    ├── package.json
+├── docker-compose.yaml          # PostgreSQL 15 + Backend + Frontend (healthchecks encadeados)
+├── docs/                        # Documentação técnica (API, ARCHITECTURE, SOLVER, DEVELOPMENT)
+├── scripts/
+│   ├── start.sh / stop.sh       # Inicialização e parada no Linux/macOS (seed direto via curl)
+│   ├── start.ps1 / stop.bat     # Scripts Windows
+│   ├── seed*.js                 # Wrappers Node opcionais para presets da API
+│   └── verify-e2e.sh            # Verificação HTTP end-to-end completa
+├── TimetablingBackend/          # Java 21 + Spring Boot 4 + OpenPDF + JUnit 5/MockMvc
+│   └── src/main/java/com/etec/timetabling/
+│       ├── config/              # CORS configurável, SecurityHeadersFilter, GlobalExceptionHandler
+│       ├── domain/              # Entidades JPA e Enums
+│       ├── repository/          # Repositórios Spring Data JPA
+│       ├── service/             # SolverService, SolverCoordinatorService, ExportService, Analytics, Audit, Backup
+│       └── web/                 # Controllers REST (/api/*)
+└── TimetablingFrontend/         # Next.js 16 Standalone + React 19 + TypeScript 5 + Vitest
     └── src/
-        ├── app/                 # Rotas App Router, Server Actions e estilos globais
-        ├── components/          # Dashboard interativo (Modais nativos <dialog>, Tabelas, PDF)
-        ├── services/            # Cliente HTTP SSR
-        └── types/               # Contratos TypeScript compartilhados
+        ├── app/                 # SSR, Server Actions, /api/export/[...slug] proxy
+        ├── components/          # layout/, tabs/, modals/, ui/, Dashboard.tsx
+        ├── hooks/               # useSolverPolling, useGradeData, useBackendExport
+        ├── services/api.ts      # Cliente HTTP SSR
+        ├── types/index.ts       # Contratos DTO
+        └── utils/gradeColors.ts # Paleta cromática + testes unitários
 ```
