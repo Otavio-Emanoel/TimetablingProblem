@@ -140,6 +140,20 @@ class ExportControllerTests {
             assertThat(pageText).contains("Prof. Ana Export");
             assertThat(pageText).contains("Turma 1MDS");
         }
+
+        MvcResult allProfsPdfRes = mockMvc.perform(get("/api/export/pdf/professores"))
+            .andExpect(status().isOk())
+            .andExpect(content().contentType(MediaType.APPLICATION_PDF))
+            .andExpect(header().string("Content-Disposition", org.hamcrest.Matchers.containsString("grade-etec-todos-professores.pdf")))
+            .andReturn();
+
+        byte[] allProfsBytes = allProfsPdfRes.getResponse().getContentAsByteArray();
+        assertThat(new String(allProfsBytes, 0, 5, StandardCharsets.US_ASCII)).isEqualTo("%PDF-");
+        try (PdfReader reader = new PdfReader(allProfsBytes)) {
+            assertThat(reader.getNumberOfPages()).isEqualTo(1);
+            String pageText = new PdfTextExtractor(reader).getTextFromPage(1);
+            assertThat(pageText).contains("Prof. Ana Export");
+        }
     }
 
     @Test
