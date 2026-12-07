@@ -1,5 +1,6 @@
 package com.etec.timetabling.service;
 
+import com.etec.timetabling.service.SolverService.SolverOptions;
 import com.etec.timetabling.web.SolverController.SolverStatusResponse;
 import jakarta.annotation.PreDestroy;
 import java.time.Instant;
@@ -56,23 +57,32 @@ public class SolverCoordinatorService {
     }
 
     public SolverStatusResponse start() {
+        return start(SolverOptions.defaults());
+    }
+
+    public SolverStatusResponse start(SolverOptions rawOptions) {
         if (!running.compareAndSet(false, true)) {
             return buildStatusResponse("RUNNING", "Solver já está rodando");
         }
+
+        SolverOptions options = rawOptions != null ? rawOptions : SolverOptions.defaults();
+        int effectiveMaxAttempts = options.effectiveMaxAttempts();
 
         cancelRequested.set(false);
         status.set("RUNNING");
         lastResult.set(null);
         errorMessage.set(null);
         currentAttempt.set(0);
-        totalAttempts.set(SolverService.DEFAULT_MAX_ATTEMPTS);
+        totalAttempts.set(effectiveMaxAttempts);
         startedAtMs.set(System.currentTimeMillis());
         finishedAtMs.set(0);
 
         executor.submit(() -> {
             try {
-                log.info("--- SOLVER INICIADO EM BACKGROUND ---");
+                log.info("--- SOLVER INICIADO EM BACKGROUND (maxAttempts={}, seed={}) ---",
+                    effectiveMaxAttempts, options.seed());
                 SolverService.SolverResult result = solverService.solve(
+                    options,
                     cancelRequested,
                     (attempt, maxAttempts) -> {
                         currentAttempt.set(attempt);

@@ -178,6 +178,33 @@ public class SolverService {
     public record SolverResult(int scheduled, int unscheduled, String details) {
     }
 
+    /** Opções configuráveis de execução do solver. */
+    public record SolverOptions(
+            Integer maxAttempts,
+            Long seed,
+            Boolean preserveLocked,
+            Boolean optimizeWindows) {
+
+        public static SolverOptions defaults() {
+            return new SolverOptions(DEFAULT_MAX_ATTEMPTS, null, true, true);
+        }
+
+        public int effectiveMaxAttempts() {
+            if (maxAttempts == null) {
+                return DEFAULT_MAX_ATTEMPTS;
+            }
+            return Math.max(1, Math.min(100, maxAttempts));
+        }
+
+        public boolean isPreserveLocked() {
+            return preserveLocked == null || preserveLocked;
+        }
+
+        public boolean isOptimizeWindows() {
+            return optimizeWindows == null || optimizeWindows;
+        }
+    }
+
     /** Motivo detalhado de conflito para uma aula não alocada. */
     private record ConflictReason(
             String subjectName,
@@ -190,10 +217,20 @@ public class SolverService {
     // ========================= SOLVER PRINCIPAL =========================
 
     public SolverResult solve() {
-        return solve(null, null);
+        return solve(SolverOptions.defaults(), null, null);
     }
 
     public SolverResult solve(AtomicBoolean cancelRequested, BiConsumer<Integer, Integer> progressCallback) {
+        return solve(SolverOptions.defaults(), cancelRequested, progressCallback);
+    }
+
+    public SolverResult solve(
+            SolverOptions rawOptions,
+            AtomicBoolean cancelRequested,
+            BiConsumer<Integer, Integer> progressCallback) {
+        SolverOptions options = rawOptions != null ? rawOptions : SolverOptions.defaults();
+        int maxAttempts = options.effectiveMaxAttempts();
+
         log.info("========================================");
         log.info("          SOLVER INICIANDO              ");
         log.info("========================================");
@@ -285,18 +322,20 @@ public class SolverService {
         // Múltiplas tentativas sem segurar transação no banco
         AttemptResult bestAttempt = null;
 
-        for (int attempt = 1; attempt <= DEFAULT_MAX_ATTEMPTS; attempt++) {
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             if (cancelRequested != null && cancelRequested.get()) {
                 return new SolverResult(0, totalLessons, "Execução cancelada pelo usuário.");
             }
 
-            Random rng = new Random();
+            Random rng = options.seed() != null
+                    ? new Random(options.seed() + attempt)
+                    : new Random();
             AttemptResult result = runSingleAttempt(
                     allUnits, skippedLessons, profDemandPressure, unavailByProf, prefsByProf,
                     consecutivePairsByShift, timeslotsByShift, rng);
 
             if (progressCallback != null) {
-                progressCallback.accept(attempt, DEFAULT_MAX_ATTEMPTS);
+                progressCallback.accept(attempt, maxAttempts);
             }
 
             log.info("  Tentativa {}: {} alocadas, {} não alocadas",
@@ -312,10 +351,19 @@ public class SolverService {
                 bestAttempt = result;
             }
 
-            if (result.unscheduled == 0 && (result.totalWindows == 0 || attempt >= 8)) {
+            if (options.seed() == null && result.unscheduled == 0 && (result.totalWindows == 0 || attempt >= 8)) {
                 log.info("  Tentativa {} otimizada ({} janelas)! Parando.", attempt, bestAttempt.totalWindows);
                 break;
             }
+        }
+
+        if (cancelRequested != null && cancelRequested.get()) {
+            return new SolverResult(0, totalLessons, "Execução cancelada pelo usuário.");
+        }
+
+        if (bestAttempt != null && options.isOptimizeWindows()) {
+            bestAttempt = optimizeWithLocalSearch(
+                    bestAttempt, timeslotsByShift, unavailByProf, prefsByProf, cancelRequested);
         }
 
         if (cancelRequested != null && cancelRequested.get()) {
@@ -652,6 +700,244 @@ public class SolverService {
             return 0;
         }
         return Math.max(1, (int) Math.round(effective / 50.0));
+    }
+
+    // ========================= LOCAL SEARCH POST-OPTIMIZATION =========================
+
+    private AttemptResult optimizeWithLocalSearch(
+            AttemptResult base,
+            Map<ShiftType, List<SlotSnap>> timeslotsByShift,
+            Map<Long, List<TimeBlock>> unavailByProf,
+            Map<Long, List<PrefSnap>> prefsByProf,
+            AtomicBoolean cancelRequested) {
+
+        List<PlacedEntry> entries = new ArrayList<>(base.entries());
+        if (entries.size() <= 1) {
+            return base;
+        }
+
+        // Identificar pares consecutivos da mesma disciplina no mesmo dia para preservá-los intactos
+        Set<Integer> doubleProtectedIndices = findConsecutiveSameSubjectIndices(entries);
+        int currentQuality = evaluateGlobalQuality(entries, prefsByProf);
+
+        for (int pass = 0; pass < 2; pass++) {
+            if (cancelRequested != null && cancelRequested.get()) {
+                break;
+            }
+            boolean improved = false;
+
+            for (int i = 0; i < entries.size(); i++) {
+                if (cancelRequested != null && cancelRequested.get()) {
+                    break;
+                }
+                if (doubleProtectedIndices.contains(i)) {
+                    continue;
+                }
+                PlacedEntry current = entries.get(i);
+                long cgId = current.classGroup().id();
+                List<SlotSnap> shiftSlots = timeslotsByShift.getOrDefault(current.classGroup().shiftType(), List.of());
+
+                // 1. Tentar mover para um slot vazio da mesma turma
+                SlotSnap bestEmptySlot = null;
+                int bestMoveQuality = currentQuality;
+                for (SlotSnap candidate : shiftSlots) {
+                    if (candidate.id() == current.slot().id()) {
+                        continue;
+                    }
+                    if (!isSlotFreeForClassAndProfs(candidate, cgId, current.professors(), entries, i, -1, unavailByProf)) {
+                        continue;
+                    }
+                    PlacedEntry moved = new PlacedEntry(
+                            candidate, current.classGroup(), current.subjectId(), current.subjectName(), current.professors());
+                    entries.set(i, moved);
+                    int candidateQuality = evaluateGlobalQuality(entries, prefsByProf);
+                    if (candidateQuality > bestMoveQuality) {
+                        bestMoveQuality = candidateQuality;
+                        bestEmptySlot = candidate;
+                    }
+                    entries.set(i, current);
+                }
+
+                if (bestEmptySlot != null) {
+                    entries.set(i, new PlacedEntry(
+                            bestEmptySlot, current.classGroup(), current.subjectId(), current.subjectName(), current.professors()));
+                    currentQuality = bestMoveQuality;
+                    improved = true;
+                    doubleProtectedIndices = findConsecutiveSameSubjectIndices(entries);
+                    continue;
+                }
+
+                // 2. Tentar trocar com outra aula simples da mesma turma
+                int bestSwapIdx = -1;
+                int bestSwapQuality = currentQuality;
+                for (int j = i + 1; j < entries.size(); j++) {
+                    if (doubleProtectedIndices.contains(j)) {
+                        continue;
+                    }
+                    PlacedEntry other = entries.get(j);
+                    if (other.classGroup().id() != cgId || other.subjectId() == current.subjectId()) {
+                        continue;
+                    }
+                    if (!isSlotFreeForClassAndProfs(other.slot(), cgId, current.professors(), entries, i, j, unavailByProf)
+                            || !isSlotFreeForClassAndProfs(current.slot(), cgId, other.professors(), entries, i, j, unavailByProf)) {
+                        continue;
+                    }
+                    entries.set(i, new PlacedEntry(
+                            other.slot(), current.classGroup(), current.subjectId(), current.subjectName(), current.professors()));
+                    entries.set(j, new PlacedEntry(
+                            current.slot(), other.classGroup(), other.subjectId(), other.subjectName(), other.professors()));
+                    int candidateQuality = evaluateGlobalQuality(entries, prefsByProf);
+                    if (candidateQuality > bestSwapQuality) {
+                        bestSwapQuality = candidateQuality;
+                        bestSwapIdx = j;
+                    }
+                    entries.set(i, current);
+                    entries.set(j, other);
+                }
+
+                if (bestSwapIdx >= 0) {
+                    PlacedEntry other = entries.get(bestSwapIdx);
+                    entries.set(i, new PlacedEntry(
+                            other.slot(), current.classGroup(), current.subjectId(), current.subjectName(), current.professors()));
+                    entries.set(bestSwapIdx, new PlacedEntry(
+                            current.slot(), other.classGroup(), other.subjectId(), other.subjectName(), other.professors()));
+                    currentQuality = bestSwapQuality;
+                    improved = true;
+                    doubleProtectedIndices = findConsecutiveSameSubjectIndices(entries);
+                }
+            }
+
+            if (!improved) {
+                break;
+            }
+        }
+
+        Map<Long, List<TimeBlock>> profBlocks = new HashMap<>();
+        for (PlacedEntry pe : entries) {
+            TimeBlock tb = new TimeBlock(pe.slot().dayOfWeek(), pe.slot().startTime(), pe.slot().endTime());
+            for (ProfSnap p : pe.professors()) {
+                profBlocks.computeIfAbsent(p.id(), k -> new ArrayList<>()).add(tb);
+            }
+        }
+        int newWindows = calculateTotalProfessorWindows(profBlocks);
+        int newPrefs = base.preferencesTotal() > 0 ? countPreferencesMatched(entries, prefsByProf) : 0;
+        Map<String, Long> perClassCount = entries.stream()
+                .collect(Collectors.groupingBy(e -> e.classGroup().name(), Collectors.counting()));
+
+        return new AttemptResult(
+                base.scheduled(),
+                base.unscheduled(),
+                entries,
+                perClassCount,
+                base.conflicts(),
+                newPrefs,
+                base.preferencesTotal(),
+                newWindows);
+    }
+
+    private Set<Integer> findConsecutiveSameSubjectIndices(List<PlacedEntry> entries) {
+        Set<Integer> protectedIndices = new HashSet<>();
+        for (int i = 0; i < entries.size(); i++) {
+            PlacedEntry a = entries.get(i);
+            for (int j = i + 1; j < entries.size(); j++) {
+                PlacedEntry b = entries.get(j);
+                if (a.classGroup().id() == b.classGroup().id()
+                        && a.subjectId() == b.subjectId()
+                        && a.slot().dayOfWeek() == b.slot().dayOfWeek()
+                        && (a.slot().endTime().equals(b.slot().startTime())
+                                || b.slot().endTime().equals(a.slot().startTime()))) {
+                    protectedIndices.add(i);
+                    protectedIndices.add(j);
+                }
+            }
+        }
+        return protectedIndices;
+    }
+
+    private boolean isSlotFreeForClassAndProfs(
+            SlotSnap targetSlot,
+            long classGroupId,
+            List<ProfSnap> profs,
+            List<PlacedEntry> entries,
+            int ignoreIndexA,
+            int ignoreIndexB,
+            Map<Long, List<TimeBlock>> unavailByProf) {
+
+        int day = targetSlot.dayOfWeek();
+        LocalTime start = targetSlot.startTime();
+        LocalTime end = targetSlot.endTime();
+
+        for (ProfSnap prof : profs) {
+            for (TimeBlock u : unavailByProf.getOrDefault(prof.id(), List.of())) {
+                if (u.overlaps(day, start, end)) {
+                    return false;
+                }
+            }
+        }
+
+        for (int idx = 0; idx < entries.size(); idx++) {
+            if (idx == ignoreIndexA || idx == ignoreIndexB) {
+                continue;
+            }
+            PlacedEntry other = entries.get(idx);
+            SlotSnap os = other.slot();
+            if (os.dayOfWeek() != day) {
+                continue;
+            }
+            boolean overlaps = os.startTime().isBefore(end) && os.endTime().isAfter(start);
+            if (!overlaps) {
+                continue;
+            }
+            if (other.classGroup().id() == classGroupId) {
+                return false;
+            }
+            for (ProfSnap prof : profs) {
+                if (other.professors().stream().anyMatch(op -> op.id() == prof.id())) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private int evaluateGlobalQuality(List<PlacedEntry> entries, Map<Long, List<PrefSnap>> prefsByProf) {
+        Map<Long, List<TimeBlock>> profBlocks = new HashMap<>();
+        Map<Long, Map<Integer, List<TimeBlock>>> classDayBlocks = new HashMap<>();
+        Map<String, Integer> subjDayCounts = new HashMap<>();
+
+        for (PlacedEntry e : entries) {
+            TimeBlock tb = new TimeBlock(e.slot().dayOfWeek(), e.slot().startTime(), e.slot().endTime());
+            for (ProfSnap p : e.professors()) {
+                profBlocks.computeIfAbsent(p.id(), k -> new ArrayList<>()).add(tb);
+            }
+            classDayBlocks
+                    .computeIfAbsent(e.classGroup().id(), k -> new HashMap<>())
+                    .computeIfAbsent(e.slot().dayOfWeek(), k -> new ArrayList<>())
+                    .add(tb);
+            String subjDayKey = e.classGroup().id() + "-" + e.subjectId() + "-" + e.slot().dayOfWeek();
+            subjDayCounts.merge(subjDayKey, 1, Integer::sum);
+        }
+
+        int windows = calculateTotalProfessorWindows(profBlocks);
+        int classInternalGaps = 0;
+        for (Map<Integer, List<TimeBlock>> byDay : classDayBlocks.values()) {
+            for (List<TimeBlock> blocks : byDay.values()) {
+                if (blocks.size() <= 1) continue;
+                blocks.sort(Comparator.comparing(TimeBlock::startTime));
+                for (int k = 0; k < blocks.size() - 1; k++) {
+                    classInternalGaps += countGapWindows(blocks.get(k).endTime(), blocks.get(k + 1).startTime());
+                }
+            }
+        }
+        int sameDayRepeats = 0;
+        for (int count : subjDayCounts.values()) {
+            if (count > 2) {
+                sameDayRepeats += count - 2;
+            }
+        }
+        int prefsMatched = prefsByProf.isEmpty() ? 0 : countPreferencesMatched(entries, prefsByProf);
+
+        return prefsMatched * 40 - windows * 100 - classInternalGaps * 30 - sameDayRepeats * 150;
     }
 
     // ========================= BACKTRACKING =========================

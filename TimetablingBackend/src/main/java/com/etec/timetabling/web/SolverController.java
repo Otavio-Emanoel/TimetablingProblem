@@ -4,10 +4,12 @@ import com.etec.timetabling.service.GradeService;
 import com.etec.timetabling.service.SolverCoordinatorService;
 import com.etec.timetabling.service.SolverDiagnosticsService;
 import com.etec.timetabling.service.SolverDiagnosticsService.DiagnosticReport;
+import com.etec.timetabling.service.SolverService.SolverOptions;
 import java.util.List;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -44,8 +46,8 @@ public class SolverController {
     }
 
     @PostMapping("/iniciar")
-    public SolverStatusResponse start() {
-        return solverCoordinatorService.start();
+    public SolverStatusResponse start(@RequestBody(required = false) SolverOptions options) {
+        return solverCoordinatorService.start(options);
     }
 
     @PostMapping("/cancelar")
