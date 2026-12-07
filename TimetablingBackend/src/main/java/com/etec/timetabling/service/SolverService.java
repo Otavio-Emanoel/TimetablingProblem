@@ -21,6 +21,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -197,13 +198,19 @@ public class SolverService {
             }
         }
 
-        List<SchedulingUnit> allUnits = buildSchedulingUnits(allDemands, timeslotsByShift);
+        UnitBuildResult buildResult = buildSchedulingUnits(allDemands, timeslotsByShift);
+        List<SchedulingUnit> allUnits = buildResult.units();
+        int skippedLessons = buildResult.skippedLessons();
         int totalLessons = allDemands.stream().mapToInt(Demand::getQuantityPerWeek).sum();
 
-        log.info("Total: {} aulas a alocar ({} unidades)", totalLessons, allUnits.size());
+        log.info("Total: {} aulas a alocar ({} unidades, {} aulas ignoradas por falta de professor/timeslot)",
+                totalLessons, allUnits.size(), skippedLessons);
 
         if (allUnits.isEmpty()) {
-            return new SolverResult(0, 0, "Nenhuma aula a alocar.");
+            String msg = skippedLessons > 0
+                    ? String.format("Nenhuma unidade válida para alocar (%d aula(s) sem professor ou turno sem horários).", skippedLessons)
+                    : "Nenhuma aula a alocar.";
+            return new SolverResult(0, totalLessons, msg);
         }
 
         // 9. MÚLTIPLAS TENTATIVAS — seleciona a melhor grade gerada
@@ -213,7 +220,7 @@ public class SolverService {
             Random rng = new Random(); // seed diferente a cada tentativa
 
             AttemptResult result = runSingleAttempt(
-                    allUnits, profDemandPressure, unavailByProf, prefsByProf,
+                    allUnits, skippedLessons, profDemandPressure, unavailByProf, prefsByProf,
                     consecutivePairsByShift, timeslotsByShift, rng);
 
             log.info("  Tentativa {}: {} alocadas, {} não alocadas",
@@ -278,8 +285,12 @@ public class SolverService {
             int totalWindows) {
     }
 
+    private record UnitBuildResult(List<SchedulingUnit> units, int skippedLessons) {
+    }
+
     private AttemptResult runSingleAttempt(
             List<SchedulingUnit> allUnits,
+            int skippedLessons,
             Map<Long, Integer> profDemandPressure,
             Map<Long, List<TimeBlock>> unavailByProf,
             Map<Long, List<ProfessorPreference>> prefsByProf,
@@ -294,11 +305,17 @@ public class SolverService {
                     .add(unit);
         }
 
-        // Ordenar internamente com jitter aleatório para variar resultado
+        // Pré-computar MRV + jitter determinístico antes do sort para não violar o contrato do TimSort
+        Map<SchedulingUnit, Integer> mrvRank = new IdentityHashMap<>(allUnits.size());
+        for (SchedulingUnit unit : allUnits) {
+            mrvRank.put(unit, countAvailableSlots(unit, unavailByProf) + rng.nextInt(5));
+        }
+
+        // Ordenar internamente com jitter pré-computado para variar resultado
         for (List<SchedulingUnit> group : unitsByClass.values()) {
             group.sort(Comparator
                     .comparing((SchedulingUnit u) -> !u.isDouble) // doubles primeiro
-                    .thenComparingInt(u -> countAvailableSlots(u, unavailByProf) + rng.nextInt(5))
+                    .thenComparingInt(u -> mrvRank.getOrDefault(u, 0))
                     .thenComparing(Comparator.comparingInt((SchedulingUnit u) -> u.professors.stream()
                             .mapToInt(p -> profDemandPressure.getOrDefault(p.getId(), 0))
                             .max().orElse(0)).reversed()));
@@ -329,15 +346,10 @@ public class SolverService {
         Map<String, Integer> classGroupDayCount = new HashMap<>();
 
         int scheduled = 0;
-        int unscheduled = 0;
+        int unscheduled = skippedLessons;
         List<ScheduleEntry> entries = new ArrayList<>();
         List<ConflictReason> conflicts = new ArrayList<>();
         List<SchedulingUnit> failedUnits = new ArrayList<>();
-        int prefsRespected = 0;
-        int prefsTotal = 0;
-
-        // Rastrear quais slots já foram usados (para backtracking)
-        Map<Long, Set<Long>> usedSlotsByClass = new HashMap<>();
 
         for (SchedulingUnit unit : interleavedUnits) {
             if (unit.isDouble) {
@@ -347,14 +359,10 @@ public class SolverService {
                         classGroupDayCount,
                         consecutivePairsByShift.getOrDefault(
                                 unit.classGroup.getShiftType(), List.of()),
-                        entries, usedSlotsByClass, rng);
+                        entries, rng);
 
                 if (placed) {
                     scheduled += 2;
-                    prefsTotal += 2;
-                    prefsRespected += countPreferencesMatched(
-                            entries.subList(entries.size() - 2, entries.size()),
-                            prefsByProf);
                 } else {
                     // Fallback: tentar como duas aulas simples
                     for (int i = 0; i < 2; i++) {
@@ -364,23 +372,17 @@ public class SolverService {
                                 subjectDayCount, classGroupDayCount, rng);
                         if (slot != null) {
                             placeEntry(slot, unit, classGroupBlocks, professorBlocks,
-                                    subjectDayCount, classGroupDayCount, entries,
-                                    usedSlotsByClass);
+                                    subjectDayCount, classGroupDayCount, entries);
                             scheduled++;
-                            prefsTotal++;
-                            prefsRespected += countPreferencesMatched(
-                                    entries.subList(entries.size() - 1, entries.size()),
-                                    prefsByProf);
                         } else {
                             // BACKTRACKING: tentar desalocar uma aula existente
                             boolean recovered = tryBacktrack(
                                     unit, classGroupBlocks, professorBlocks,
                                     unavailByProf, prefsByProf,
                                     subjectDayCount, classGroupDayCount,
-                                    entries, usedSlotsByClass, timeslotsByShift, rng);
+                                    entries, timeslotsByShift, rng);
                             if (recovered) {
                                 scheduled++;
-                                prefsTotal++;
                             } else {
                                 unscheduled++;
                                 SchedulingUnit failedSingle = new SchedulingUnit(
@@ -402,23 +404,17 @@ public class SolverService {
 
                 if (bestSlot != null) {
                     placeEntry(bestSlot, unit, classGroupBlocks, professorBlocks,
-                            subjectDayCount, classGroupDayCount, entries,
-                            usedSlotsByClass);
+                            subjectDayCount, classGroupDayCount, entries);
                     scheduled++;
-                    prefsTotal++;
-                    prefsRespected += countPreferencesMatched(
-                            entries.subList(entries.size() - 1, entries.size()),
-                            prefsByProf);
                 } else {
                     // BACKTRACKING
                     boolean recovered = tryBacktrack(
                             unit, classGroupBlocks, professorBlocks,
                             unavailByProf, prefsByProf,
                             subjectDayCount, classGroupDayCount,
-                            entries, usedSlotsByClass, timeslotsByShift, rng);
+                            entries, timeslotsByShift, rng);
                     if (recovered) {
                         scheduled++;
-                        prefsTotal++;
                     } else {
                         unscheduled++;
                         failedUnits.add(unit);
@@ -444,12 +440,9 @@ public class SolverService {
                             subjectDayCount, classGroupDayCount, rng);
                     if (slot != null) {
                         placeEntry(slot, failedUnit, classGroupBlocks, professorBlocks,
-                                subjectDayCount, classGroupDayCount, entries, usedSlotsByClass);
+                                subjectDayCount, classGroupDayCount, entries);
                         scheduled++;
                         unscheduled--;
-                        prefsTotal++;
-                        prefsRespected += countPreferencesMatched(
-                                entries.subList(entries.size() - 1, entries.size()), prefsByProf);
                         continue;
                     }
                     // Tentar backtracking agressivo
@@ -457,11 +450,10 @@ public class SolverService {
                             failedUnit, classGroupBlocks, professorBlocks,
                             unavailByProf, prefsByProf,
                             subjectDayCount, classGroupDayCount,
-                            entries, usedSlotsByClass, timeslotsByShift, rng);
+                            entries, timeslotsByShift, rng);
                     if (recovered) {
                         scheduled++;
                         unscheduled--;
-                        prefsTotal++;
                     } else {
                         stillFailed.add(failedUnit);
                     }
@@ -476,8 +468,8 @@ public class SolverService {
         }
 
         // Contagem final de preferências sobre as entradas efetivamente alocadas
-        prefsTotal = prefsByProf.values().stream().mapToInt(List::size).sum();
-        prefsRespected = prefsTotal > 0 ? countPreferencesMatched(entries, prefsByProf) : 0;
+        int prefsTotal = prefsByProf.values().stream().mapToInt(List::size).sum();
+        int prefsRespected = prefsTotal > 0 ? countPreferencesMatched(entries, prefsByProf) : 0;
 
         // Contagem por turma
         Map<String, Long> perClassCount = entries.stream()
@@ -532,7 +524,6 @@ public class SolverService {
             Map<String, Integer> subjectDayCount,
             Map<String, Integer> classGroupDayCount,
             List<ScheduleEntry> entries,
-            Map<Long, Set<Long>> usedSlotsByClass,
             Map<ShiftType, List<Timeslot>> timeslotsByShift,
             Random rng) {
 
@@ -598,7 +589,7 @@ public class SolverService {
 
             // Remover temporariamente a vítima
             removeEntry(victim, classGroupBlocks, professorBlocks,
-                    subjectDayCount, classGroupDayCount, entries, usedSlotsByClass);
+                    subjectDayCount, classGroupDayCount, entries);
 
             // ★ FIX: Tentar encontrar QUALQUER slot para a unit (não apenas o da vítima)
             Timeslot slotForUnit = findBestSingleSlot(
@@ -608,7 +599,7 @@ public class SolverService {
 
             if (slotForUnit != null) {
                 placeEntry(slotForUnit, unit, classGroupBlocks, professorBlocks,
-                        subjectDayCount, classGroupDayCount, entries, usedSlotsByClass);
+                        subjectDayCount, classGroupDayCount, entries);
 
                 // Tentar realocar a vítima em outro slot
                 Timeslot newSlotForVictim = findBestSingleSlot(
@@ -619,19 +610,19 @@ public class SolverService {
                 if (newSlotForVictim != null) {
                     placeEntry(newSlotForVictim, victimUnit, classGroupBlocks,
                             professorBlocks, subjectDayCount, classGroupDayCount,
-                            entries, usedSlotsByClass);
+                            entries);
                     return true; // Sucesso! Re-alocou ambas
                 } else {
                     // Falhou — desfazer: remover a nova e re-inserir a vítima
                     removeLastEntry(entries, classGroupBlocks, professorBlocks,
-                            subjectDayCount, classGroupDayCount, usedSlotsByClass);
+                            subjectDayCount, classGroupDayCount);
                     placeEntry(victimSlot, victimUnit, classGroupBlocks, professorBlocks,
-                            subjectDayCount, classGroupDayCount, entries, usedSlotsByClass);
+                            subjectDayCount, classGroupDayCount, entries);
                 }
             } else {
                 // Não conseguiu alocar — re-inserir vítima
                 placeEntry(victimSlot, victimUnit, classGroupBlocks, professorBlocks,
-                        subjectDayCount, classGroupDayCount, entries, usedSlotsByClass);
+                        subjectDayCount, classGroupDayCount, entries);
             }
         }
 
@@ -923,7 +914,6 @@ public class SolverService {
             Map<String, Integer> classGroupDayCount,
             List<SlotPair> availablePairs,
             List<ScheduleEntry> entries,
-            Map<Long, Set<Long>> usedSlotsByClass,
             Random rng) {
 
         SlotPair bestPair = null;
@@ -965,7 +955,7 @@ public class SolverService {
 
         for (Timeslot slot : List.of(bestPair.first, bestPair.second)) {
             placeEntry(slot, unit, classGroupBlocks, professorBlocks,
-                    subjectDayCount, classGroupDayCount, entries, usedSlotsByClass);
+                    subjectDayCount, classGroupDayCount, entries);
         }
 
         return true;
@@ -980,8 +970,7 @@ public class SolverService {
             Map<Long, List<TimeBlock>> professorBlocks,
             Map<String, Integer> subjectDayCount,
             Map<String, Integer> classGroupDayCount,
-            List<ScheduleEntry> entries,
-            Map<Long, Set<Long>> usedSlotsByClass) {
+            List<ScheduleEntry> entries) {
 
         ScheduleEntry entry = new ScheduleEntry();
         entry.setTimeslot(slot);
@@ -1010,10 +999,6 @@ public class SolverService {
 
         String cgDayKey = unit.classGroup.getId() + "-" + slot.getDayOfWeek();
         classGroupDayCount.merge(cgDayKey, 1, Integer::sum);
-
-        usedSlotsByClass
-                .computeIfAbsent(unit.classGroup.getId(), k -> new HashSet<>())
-                .add(slot.getId());
     }
 
     private void removeEntry(
@@ -1022,8 +1007,7 @@ public class SolverService {
             Map<Long, List<TimeBlock>> professorBlocks,
             Map<String, Integer> subjectDayCount,
             Map<String, Integer> classGroupDayCount,
-            List<ScheduleEntry> entries,
-            Map<Long, Set<Long>> usedSlotsByClass) {
+            List<ScheduleEntry> entries) {
 
         entries.remove(entry);
 
@@ -1047,10 +1031,6 @@ public class SolverService {
 
         String cgDayKey = entry.getClassGroup().getId() + "-" + slot.getDayOfWeek();
         classGroupDayCount.merge(cgDayKey, -1, Integer::sum);
-
-        Set<Long> usedSlots = usedSlotsByClass.get(entry.getClassGroup().getId());
-        if (usedSlots != null)
-            usedSlots.remove(slot.getId());
     }
 
     private void removeLastEntry(
@@ -1058,13 +1038,12 @@ public class SolverService {
             Map<Long, List<TimeBlock>> classGroupBlocks,
             Map<Long, List<TimeBlock>> professorBlocks,
             Map<String, Integer> subjectDayCount,
-            Map<String, Integer> classGroupDayCount,
-            Map<Long, Set<Long>> usedSlotsByClass) {
+            Map<String, Integer> classGroupDayCount) {
         if (entries.isEmpty())
             return;
         ScheduleEntry last = entries.getLast();
         removeEntry(last, classGroupBlocks, professorBlocks,
-                subjectDayCount, classGroupDayCount, entries, usedSlotsByClass);
+                subjectDayCount, classGroupDayCount, entries);
     }
 
     // ========================= PREFERENCE COUNTING =========================
@@ -1131,7 +1110,7 @@ public class SolverService {
         for (ProfessorUnavailability u : all) {
             long profId = u.getProfessor().getId();
             if (u.getDayOfWeek() == 0) {
-                for (int day = 1; day <= 5; day++) {
+                for (int day = 1; day <= 7; day++) {
                     map.computeIfAbsent(profId, k -> new ArrayList<>())
                             .add(new TimeBlock(day, u.getStartTime(), u.getEndTime()));
                 }
@@ -1143,14 +1122,17 @@ public class SolverService {
         return map;
     }
 
-    private List<SchedulingUnit> buildSchedulingUnits(
+    private UnitBuildResult buildSchedulingUnits(
             List<Demand> allDemands,
             Map<ShiftType, List<Timeslot>> timeslotsByShift) {
         List<SchedulingUnit> units = new ArrayList<>();
+        int skippedLessons = 0;
         for (Demand demand : allDemands) {
+            int qty = demand.getQuantityPerWeek();
             if (demand.getProfessors().isEmpty()) {
-                log.warn("Demanda #{} '{}' sem professores — ignorada",
-                        demand.getId(), demand.getSubject().getName());
+                log.warn("Demanda #{} '{}' sem professores — ignorada ({} aulas)",
+                        demand.getId(), demand.getSubject().getName(), qty);
+                skippedLessons += qty;
                 continue;
             }
 
@@ -1160,12 +1142,11 @@ public class SolverService {
                     cg.getShiftType(), List.of());
 
             if (eligible.isEmpty()) {
-                log.warn("Turma '{}' ({}) sem timeslots disponíveis",
-                        cg.getName(), cg.getShiftType());
+                log.warn("Turma '{}' ({}) sem timeslots disponíveis ({} aulas ignoradas)",
+                        cg.getName(), cg.getShiftType(), qty);
+                skippedLessons += qty;
                 continue;
             }
-
-            int qty = demand.getQuantityPerWeek();
 
             if (demand.isAllowDoubleLesson() && qty >= 2) {
                 int doubles = qty / 2;
@@ -1182,7 +1163,7 @@ public class SolverService {
                 }
             }
         }
-        return units;
+        return new UnitBuildResult(units, skippedLessons);
     }
 
     private String buildReport(AttemptResult result) {
