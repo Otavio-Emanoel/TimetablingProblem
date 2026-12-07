@@ -15,15 +15,12 @@ import com.etec.timetabling.repository.ScheduleEntryRepository;
 import com.etec.timetabling.web.GradeController.GradeAuditResponse;
 import com.etec.timetabling.web.GradeController.MissingDemandItem;
 import com.etec.timetabling.web.GradeController.ProfessorStatItem;
-import java.time.Duration;
 import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.stream.Collectors;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -34,9 +31,6 @@ import org.springframework.transaction.annotation.Transactional;
  */
 @Service
 public class GradeAuditService {
-
-    private static final LocalTime LUNCH_START = LocalTime.of(12, 30);
-    private static final LocalTime LUNCH_END = LocalTime.of(13, 30);
 
     private final DemandRepository demandRepository;
     private final ScheduleEntryRepository scheduleEntryRepository;
@@ -82,6 +76,8 @@ public class GradeAuditService {
         List<ProfessorStatItem> professorStats = new ArrayList<>();
         int totalWindows = 0;
 
+        detectClassGroupIssues(allEntries, professorConflicts);
+
         for (Professor prof : allProfessors) {
             List<ScheduleEntry> profEntries = new ArrayList<>(entriesByProf.getOrDefault(prof.getId(), List.of()));
             profEntries.sort(Comparator.comparing((ScheduleEntry e) -> e.getTimeslot().getDayOfWeek())
@@ -124,9 +120,11 @@ public class GradeAuditService {
             ));
         }
 
+        int totalMissing = missingDemands.stream().mapToInt(MissingDemandItem::missing).sum();
         int score = calculateQualityScore(
             totalDemanded,
             totalScheduled,
+            totalMissing,
             professorConflicts.size(),
             unavailabilityViolations.size(),
             totalWindows
@@ -213,6 +211,40 @@ public class GradeAuditService {
         }
     }
 
+    private void detectClassGroupIssues(List<ScheduleEntry> allEntries, List<String> issues) {
+        Map<Long, List<ScheduleEntry>> byClass = allEntries.stream()
+            .collect(Collectors.groupingBy(e -> e.getClassGroup().getId()));
+        for (List<ScheduleEntry> classEntries : byClass.values()) {
+            List<ScheduleEntry> sorted = new ArrayList<>(classEntries);
+            sorted.sort(Comparator.comparing((ScheduleEntry e) -> e.getTimeslot().getDayOfWeek())
+                .thenComparing(e -> e.getTimeslot().getStartTime()));
+            for (int i = 0; i < sorted.size(); i++) {
+                ScheduleEntry a = sorted.get(i);
+                Timeslot ta = a.getTimeslot();
+                if (ta.getShiftType() != a.getClassGroup().getShiftType()) {
+                    issues.add(String.format(
+                        "Turma %s possui aula de %s em turno incompatível (%s)",
+                        a.getClassGroup().getName(), a.getSubject().getName(), ta.getShiftType()
+                    ));
+                }
+                for (int j = i + 1; j < sorted.size(); j++) {
+                    ScheduleEntry b = sorted.get(j);
+                    Timeslot tb = b.getTimeslot();
+                    if (ta.getDayOfWeek() == tb.getDayOfWeek()
+                            && ta.getStartTime().isBefore(tb.getEndTime())
+                            && ta.getEndTime().isAfter(tb.getStartTime())) {
+                        issues.add(String.format(
+                            "Turma %s com choque de horário (%s e %s) no dia %d (%s-%s)",
+                            a.getClassGroup().getName(), a.getSubject().getName(),
+                            b.getSubject().getName(), ta.getDayOfWeek(),
+                            ta.getStartTime(), ta.getEndTime()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     private int countProfessorWindows(List<ScheduleEntry> profEntries) {
         Map<Integer, List<ScheduleEntry>> byDay = new HashMap<>();
         for (ScheduleEntry e : profEntries) {
@@ -225,11 +257,7 @@ public class GradeAuditService {
             for (int k = 0; k < dayList.size() - 1; k++) {
                 LocalTime endCurrent = dayList.get(k).getTimeslot().getEndTime();
                 LocalTime startNext = dayList.get(k + 1).getTimeslot().getStartTime();
-                long gapMinutes = Duration.between(endCurrent, startNext).toMinutes();
-                // Intervalos de recreio (20 min) ou almoço (60 min entre 12:30 e 13:30) não são janelas ociosas de aula.
-                if (gapMinutes >= 45 && !(endCurrent.equals(LUNCH_START) && startNext.equals(LUNCH_END))) {
-                    windows += (int) (gapMinutes / 50);
-                }
+                windows += SolverService.countGapWindows(endCurrent, startNext);
             }
         }
         return windows;
@@ -237,14 +265,18 @@ public class GradeAuditService {
 
     private boolean evaluatePreference(ProfessorPreference pref, List<ScheduleEntry> profEntries) {
         if (pref.getType() == PreferenceType.PREFERRED) {
-            return profEntries.stream().anyMatch(e -> matchesPreferenceSlot(pref, e.getTimeslot()));
+            return profEntries.stream().anyMatch(e -> matchesPreferenceSlot(pref, e));
         }
-        return profEntries.stream().noneMatch(e -> matchesPreferenceSlot(pref, e.getTimeslot()));
+        return profEntries.stream().noneMatch(e -> matchesPreferenceSlot(pref, e));
     }
 
-    private boolean matchesPreferenceSlot(ProfessorPreference pref, Timeslot slot) {
+    private boolean matchesPreferenceSlot(ProfessorPreference pref, ScheduleEntry entry) {
+        Timeslot slot = entry.getTimeslot();
         boolean dayMatches = pref.getDayOfWeek() == 0 || pref.getDayOfWeek() == slot.getDayOfWeek();
         if (!dayMatches) {
+            return false;
+        }
+        if (pref.getSubject() != null && !pref.getSubject().getId().equals(entry.getSubject().getId())) {
             return false;
         }
         if (pref.getStartTime() == null || pref.getEndTime() == null) {
@@ -256,14 +288,14 @@ public class GradeAuditService {
     private int calculateQualityScore(
         int totalDemanded,
         int totalScheduled,
+        int totalMissing,
         int conflictsCount,
         int violationsCount,
         int totalWindows
     ) {
         int score = 100;
         if (totalDemanded > 0) {
-            int missing = Math.max(0, totalDemanded - totalScheduled);
-            score -= Math.min(50, (int) Math.round((double) missing / totalDemanded * 60));
+            score -= Math.min(50, (int) Math.round((double) totalMissing / totalDemanded * 60));
         } else if (totalScheduled == 0) {
             score = 0;
         }

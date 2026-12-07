@@ -49,6 +49,9 @@ public class SolverService {
 
     private static final Logger log = LoggerFactory.getLogger(SolverService.class);
 
+    private static final LocalTime LUNCH_START = LocalTime.of(12, 30);
+    private static final LocalTime LUNCH_END = LocalTime.of(13, 30);
+
     /** Número de tentativas completas que o solver faz, selecionando a melhor. */
     private static final int MAX_ATTEMPTS = 25;
 
@@ -495,14 +498,32 @@ public class SolverService {
                 for (int i = 0; i < dayList.size() - 1; i++) {
                     LocalTime endCurrent = dayList.get(i).endTime();
                     LocalTime startNext = dayList.get(i + 1).startTime();
-                    long gapMinutes = java.time.Duration.between(endCurrent, startNext).toMinutes();
-                    if (gapMinutes >= 45 && !(endCurrent.equals(LocalTime.of(12, 30)) && startNext.equals(LocalTime.of(13, 30)))) {
-                        windows += (int) (gapMinutes / 50);
-                    }
+                    windows += countGapWindows(endCurrent, startNext);
                 }
             }
         }
         return windows;
+    }
+
+    static long effectiveGapMinutes(LocalTime endCurrent, LocalTime startNext) {
+        long total = java.time.Duration.between(endCurrent, startNext).toMinutes();
+        if (total <= 0) {
+            return 0;
+        }
+        LocalTime overlapStart = endCurrent.isAfter(LUNCH_START) ? endCurrent : LUNCH_START;
+        LocalTime overlapEnd = startNext.isBefore(LUNCH_END) ? startNext : LUNCH_END;
+        long lunchOverlap = overlapStart.isBefore(overlapEnd)
+                ? java.time.Duration.between(overlapStart, overlapEnd).toMinutes()
+                : 0;
+        return Math.max(0, total - lunchOverlap);
+    }
+
+    static int countGapWindows(LocalTime endCurrent, LocalTime startNext) {
+        long effective = effectiveGapMinutes(endCurrent, startNext);
+        if (effective < 45) {
+            return 0;
+        }
+        return Math.max(1, (int) Math.round(effective / 50.0));
     }
 
     // ========================= BACKTRACKING =========================
@@ -804,28 +825,37 @@ public class SolverService {
             if (!profDayBlocks.isEmpty()) {
                 score += 25;
 
-                // Distância mínima até outra aula do professor no mesmo dia
-                long minGapMinutes = Long.MAX_VALUE;
+                // Distância mínima efetiva (descontando intervalo de almoço 12:30-13:30) até outra aula do professor no mesmo dia
+                long minEffectiveGap = Long.MAX_VALUE;
+                long minRawGap = Long.MAX_VALUE;
                 for (TimeBlock b : profDayBlocks) {
-                    long gap;
+                    long effGap;
+                    long rawGap;
                     if (!b.endTime().isAfter(slot.getStartTime())) {
-                        gap = java.time.Duration.between(b.endTime(), slot.getStartTime()).toMinutes();
+                        rawGap = java.time.Duration.between(b.endTime(), slot.getStartTime()).toMinutes();
+                        effGap = effectiveGapMinutes(b.endTime(), slot.getStartTime());
                     } else if (!slot.getEndTime().isAfter(b.startTime())) {
-                        gap = java.time.Duration.between(slot.getEndTime(), b.startTime()).toMinutes();
+                        rawGap = java.time.Duration.between(slot.getEndTime(), b.startTime()).toMinutes();
+                        effGap = effectiveGapMinutes(slot.getEndTime(), b.startTime());
                     } else {
-                        gap = 0;
+                        rawGap = 0;
+                        effGap = 0;
                     }
-                    if (gap < minGapMinutes) {
-                        minGapMinutes = gap;
+                    if (effGap < minEffectiveGap) {
+                        minEffectiveGap = effGap;
+                        minRawGap = rawGap;
                     }
                 }
 
-                // Adjacente direto ou separado apenas pelo intervalo de 20 min (09:40-10:00)
-                if (minGapMinutes <= 20) {
+                // Adjacente direto, recreio (20 min) ou separado apenas pelo almoço (effGap == 0)
+                if (minRawGap <= 20) {
                     score += 75;
-                } else if (minGapMinutes >= 45) {
-                    // Penalizar criação de janelas ociosas no mesmo dia
-                    score -= (int) Math.min(180, (minGapMinutes / 50) * 45);
+                } else if (minEffectiveGap <= 20) {
+                    score += 40;
+                } else if (minEffectiveGap >= 45) {
+                    // Penalizar criação de janelas ociosas reais no mesmo dia
+                    int windowCount = Math.max(1, (int) Math.round(minEffectiveGap / 50.0));
+                    score -= Math.min(180, windowCount * 45);
                 }
             }
 
@@ -836,16 +866,7 @@ public class SolverService {
             // ★ PREFERÊNCIAS DO PROFESSOR ★
             List<ProfessorPreference> prefs = prefsByProf.getOrDefault(prof.getId(), List.of());
             for (ProfessorPreference pref : prefs) {
-                boolean matchesDay = pref.getDayOfWeek() == 0 || pref.getDayOfWeek() == day;
-                boolean matchesTime = true;
-                if (pref.getStartTime() != null && pref.getEndTime() != null) {
-                    matchesTime = !slot.getStartTime().isBefore(pref.getStartTime())
-                            && !slot.getEndTime().isAfter(pref.getEndTime());
-                }
-                boolean matchesSubject = pref.getSubject() == null
-                        || pref.getSubject().getId().equals(subjId);
-
-                if (matchesDay && matchesTime && matchesSubject) {
+                if (matchesPreference(pref, slot, subjId)) {
                     int bonusMagnitude = pref.getWeight() * 50; // peso 1-10 → 50-500 pontos
                     if (pref.getType() == PreferenceType.PREFERRED) {
                         score += bonusMagnitude;
@@ -1049,33 +1070,43 @@ public class SolverService {
     // ========================= PREFERENCE COUNTING =========================
 
     private int countPreferencesMatched(
-            List<ScheduleEntry> newEntries,
+            List<ScheduleEntry> entries,
             Map<Long, List<ProfessorPreference>> prefsByProf) {
-        int count = 0;
-        for (ScheduleEntry entry : newEntries) {
-            Timeslot slot = entry.getTimeslot();
+        Map<Long, List<ScheduleEntry>> entriesByProf = new HashMap<>();
+        for (ScheduleEntry entry : entries) {
             for (Professor prof : entry.getProfessors()) {
-                List<ProfessorPreference> prefs = prefsByProf.getOrDefault(
-                        prof.getId(), List.of());
-                for (ProfessorPreference pref : prefs) {
-                    if (pref.getType() != PreferenceType.PREFERRED)
-                        continue;
-                    boolean matchDay = pref.getDayOfWeek() == 0
-                            || pref.getDayOfWeek() == slot.getDayOfWeek();
-                    boolean matchTime = true;
-                    if (pref.getStartTime() != null && pref.getEndTime() != null) {
-                        matchTime = !slot.getStartTime().isBefore(pref.getStartTime())
-                                && !slot.getEndTime().isAfter(pref.getEndTime());
-                    }
-                    boolean matchSubj = pref.getSubject() == null
-                            || pref.getSubject().getId().equals(entry.getSubject().getId());
-                    if (matchDay && matchTime && matchSubj) {
-                        count++;
-                    }
+                entriesByProf.computeIfAbsent(prof.getId(), k -> new ArrayList<>()).add(entry);
+            }
+        }
+
+        int satisfied = 0;
+        for (var mapEntry : prefsByProf.entrySet()) {
+            List<ScheduleEntry> profEntries = entriesByProf.getOrDefault(mapEntry.getKey(), List.of());
+            for (ProfessorPreference pref : mapEntry.getValue()) {
+                boolean hasMatch = profEntries.stream()
+                        .anyMatch(e -> matchesPreference(pref, e.getTimeslot(), e.getSubject().getId()));
+                if ((pref.getType() == PreferenceType.PREFERRED && hasMatch)
+                        || (pref.getType() == PreferenceType.AVOID && !hasMatch)) {
+                    satisfied++;
                 }
             }
         }
-        return count;
+        return satisfied;
+    }
+
+    private boolean matchesPreference(ProfessorPreference pref, Timeslot slot, Long subjectId) {
+        boolean matchDay = pref.getDayOfWeek() == 0 || pref.getDayOfWeek() == slot.getDayOfWeek();
+        if (!matchDay) {
+            return false;
+        }
+        if (pref.getSubject() != null && !pref.getSubject().getId().equals(subjectId)) {
+            return false;
+        }
+        if (pref.getStartTime() == null || pref.getEndTime() == null) {
+            return true;
+        }
+        return pref.getStartTime().isBefore(slot.getEndTime())
+                && pref.getEndTime().isAfter(slot.getStartTime());
     }
 
     /**
