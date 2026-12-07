@@ -61,31 +61,16 @@ public class TimeslotService {
         return timeslotRepository.findByShiftTypeOrderByDayOfWeekAscStartTimeAsc(shiftType);
     }
 
+    @Transactional(readOnly = true)
+    public Timeslot get(Long id) {
+        return timeslotRepository.findById(id)
+            .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+    }
+
     @Transactional
     public Timeslot create(TimeslotRequest request) {
         int day = parseDayOfWeek(request.dayOfWeek());
-        if (!request.startTime().isBefore(request.endTime())) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "startTime deve ser anterior a endTime");
-        }
-        if (timeslotRepository.existsByDayOfWeekAndStartTimeAndEndTimeAndShiftType(
-                day, request.startTime(), request.endTime(), request.shiftType())) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Timeslot ja cadastrado");
-        }
-
-        // Impede criação de slot sobreposto no mesmo dia e turno
-        List<Timeslot> sameShiftSlots = timeslotRepository
-            .findByShiftTypeOrderByDayOfWeekAscStartTimeAsc(request.shiftType());
-        for (Timeslot existing : sameShiftSlots) {
-            if (existing.getDayOfWeek() == day
-                    && existing.getStartTime().isBefore(request.endTime())
-                    && existing.getEndTime().isAfter(request.startTime())) {
-                throw new ResponseStatusException(
-                    HttpStatus.CONFLICT,
-                    String.format("Horario sobreposto a slot existente (%s-%s)",
-                        existing.getStartTime(), existing.getEndTime())
-                );
-            }
-        }
+        validateTimeslotRangeAndConflicts(null, day, request.startTime(), request.endTime(), request.shiftType());
 
         Timeslot timeslot = new Timeslot();
         timeslot.setDayOfWeek(day);
@@ -93,6 +78,57 @@ public class TimeslotService {
         timeslot.setEndTime(request.endTime());
         timeslot.setShiftType(request.shiftType());
         return timeslotRepository.save(timeslot);
+    }
+
+    @Transactional
+    public Timeslot update(Long id, TimeslotRequest request) {
+        Timeslot existing = get(id);
+        int day = parseDayOfWeek(request.dayOfWeek());
+        validateTimeslotRangeAndConflicts(id, day, request.startTime(), request.endTime(), request.shiftType());
+
+        if (existing.getShiftType() != request.shiftType()) {
+            scheduleEntryRepository.deleteByTimeslotId(id);
+        }
+
+        existing.setDayOfWeek(day);
+        existing.setStartTime(request.startTime());
+        existing.setEndTime(request.endTime());
+        existing.setShiftType(request.shiftType());
+        return timeslotRepository.save(existing);
+    }
+
+    private void validateTimeslotRangeAndConflicts(
+        Long excludeId,
+        int day,
+        LocalTime startTime,
+        LocalTime endTime,
+        ShiftType shiftType
+    ) {
+        if (!startTime.isBefore(endTime)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "startTime deve ser anterior a endTime");
+        }
+
+        List<Timeslot> sameShiftSlots = timeslotRepository
+            .findByShiftTypeOrderByDayOfWeekAscStartTimeAsc(shiftType);
+        for (Timeslot existing : sameShiftSlots) {
+            if (excludeId != null && existing.getId().equals(excludeId)) {
+                continue;
+            }
+            if (existing.getDayOfWeek() == day
+                    && existing.getStartTime().equals(startTime)
+                    && existing.getEndTime().equals(endTime)) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "Timeslot ja cadastrado");
+            }
+            if (existing.getDayOfWeek() == day
+                    && existing.getStartTime().isBefore(endTime)
+                    && existing.getEndTime().isAfter(startTime)) {
+                throw new ResponseStatusException(
+                    HttpStatus.CONFLICT,
+                    String.format("Horario sobreposto a slot existente (%s-%s)",
+                        existing.getStartTime(), existing.getEndTime())
+                );
+            }
+        }
     }
 
     /**
@@ -128,6 +164,19 @@ public class TimeslotService {
         availabilityRepository.deleteByTimeslotId(id);
         scheduleEntryRepository.deleteByTimeslotId(id);
         timeslotRepository.deleteById(id);
+    }
+
+    @Transactional
+    public void deleteByShift(ShiftType shiftType) {
+        List<Timeslot> slots = timeslotRepository.findByShiftTypeOrderByDayOfWeekAscStartTimeAsc(shiftType);
+        for (Timeslot slot : slots) {
+            lessonRepository.deleteByTimeslotId(slot.getId());
+            availabilityRepository.deleteByTimeslotId(slot.getId());
+            scheduleEntryRepository.deleteByTimeslotId(slot.getId());
+        }
+        if (!slots.isEmpty()) {
+            timeslotRepository.deleteAll(slots);
+        }
     }
 
     private int saveSlotIfAbsent(int day, LocalTime start, LocalTime end, ShiftType shift) {

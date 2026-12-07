@@ -12,12 +12,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 import org.springframework.http.ResponseEntity;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
@@ -70,16 +73,32 @@ public class ProfessorPreferenceController {
 
     // ====================== ENDPOINTS ======================
 
-    /** Listar todas as preferências. */
+    /** Listar todas as preferências (ou filtrar por professorId). */
     @GetMapping
-    public List<PreferenceResponse> listAll() {
-        return preferenceRepository.findAll().stream()
-                .map(this::toResponse)
-                .collect(Collectors.toList());
+    @Transactional(readOnly = true)
+    public List<PreferenceResponse> listAll(
+        @RequestParam(name = "professorId", required = false) Long professorId
+    ) {
+        List<ProfessorPreference> items = professorId == null
+            ? preferenceRepository.findAll()
+            : preferenceRepository.findByProfessorId(professorId);
+        return items.stream()
+            .map(this::toResponse)
+            .collect(Collectors.toList());
+    }
+
+    /** Buscar preferência por ID. */
+    @GetMapping("/{id}")
+    @Transactional(readOnly = true)
+    public ResponseEntity<?> getById(@PathVariable Long id) {
+        return preferenceRepository.findById(id)
+            .<ResponseEntity<?>>map(pref -> ResponseEntity.ok(toResponse(pref)))
+            .orElseGet(() -> ResponseEntity.status(404).body(Map.of("error", "Preferência não encontrada")));
     }
 
     /** Listar preferências de um professor. */
     @GetMapping("/professor/{professorId}")
+    @Transactional(readOnly = true)
     public List<PreferenceResponse> listByProfessor(@PathVariable Long professorId) {
         return preferenceRepository.findByProfessorId(professorId).stream()
                 .map(this::toResponse)
@@ -88,8 +107,29 @@ public class ProfessorPreferenceController {
 
     /** Criar nova preferência. */
     @PostMapping
+    @Transactional
     public ResponseEntity<?> create(@RequestBody PreferenceRequest req) {
-        // Validações
+        return savePreference(null, req, 201);
+    }
+
+    /** Atualizar uma preferência existente. */
+    @PutMapping("/{id}")
+    @Transactional
+    public ResponseEntity<?> update(@PathVariable Long id, @RequestBody PreferenceRequest req) {
+        return savePreference(id, req, 200);
+    }
+
+    private ResponseEntity<?> savePreference(Long existingId, PreferenceRequest req, int successStatus) {
+        ProfessorPreference pref;
+        if (existingId != null) {
+            pref = preferenceRepository.findById(existingId).orElse(null);
+            if (pref == null) {
+                return ResponseEntity.status(404).body(Map.of("error", "Preferência não encontrada"));
+            }
+        } else {
+            pref = new ProfessorPreference();
+        }
+
         if (req.professorId() == null || req.professorId() <= 0) {
             return ResponseEntity.badRequest().body(Map.of("error", "professorId é obrigatório"));
         }
@@ -105,12 +145,6 @@ public class ProfessorPreferenceController {
             return ResponseEntity.status(404).body(Map.of("error", "Professor não encontrado"));
         }
 
-        ProfessorPreference pref = new ProfessorPreference();
-        pref.setProfessor(professor);
-        pref.setDayOfWeek(req.dayOfWeek());
-        pref.setWeight(req.weight());
-
-        // Tipo da preferência (PREFERRED ou AVOID)
         PreferenceType resolvedType = PreferenceType.PREFERRED;
         if (req.type() != null && !req.type().isBlank()) {
             try {
@@ -120,31 +154,26 @@ public class ProfessorPreferenceController {
                         Map.of("error", "type deve ser PREFERRED ou AVOID"));
             }
         }
-        pref.setType(resolvedType);
 
-        // Matéria opcional
+        Subject subject = null;
         if (req.subjectId() != null) {
             if (req.subjectId() <= 0) {
                 return ResponseEntity.badRequest().body(Map.of("error", "subjectId deve ser positivo"));
             }
-            Subject subject = subjectRepository.findById(req.subjectId()).orElse(null);
+            subject = subjectRepository.findById(req.subjectId()).orElse(null);
             if (subject == null) {
                 return ResponseEntity.status(404).body(Map.of("error", "Matéria não encontrada"));
             }
-            pref.setSubject(subject);
         }
 
-        // Horários opcionais
         LocalTime start = null;
         LocalTime end = null;
         try {
             if (req.startTime() != null && !req.startTime().isBlank()) {
                 start = LocalTime.parse(req.startTime().trim());
-                pref.setStartTime(start);
             }
             if (req.endTime() != null && !req.endTime().isBlank()) {
                 end = LocalTime.parse(req.endTime().trim());
-                pref.setEndTime(end);
             }
         } catch (Exception e) {
             return ResponseEntity.badRequest().body(Map.of("error", "Formato de horário inválido (use HH:mm)"));
@@ -157,23 +186,33 @@ public class ProfessorPreferenceController {
             return ResponseEntity.badRequest().body(Map.of("error", "startTime deve ser anterior a endTime"));
         }
 
-        if (preferenceRepository.existsByProfessorIdAndDayOfWeekAndStartTimeAndEndTimeAndType(
-                professor.getId(), req.dayOfWeek(), start, end, resolvedType)) {
+        Long subjectId = subject != null ? subject.getId() : null;
+        if (preferenceRepository.existsDuplicate(
+                professor.getId(), subjectId, req.dayOfWeek(), start, end, resolvedType, existingId)) {
             return ResponseEntity.status(409).body(Map.of("error", "Preferência idêntica já cadastrada para este professor"));
         }
 
+        pref.setProfessor(professor);
+        pref.setSubject(subject);
+        pref.setDayOfWeek(req.dayOfWeek());
+        pref.setStartTime(start);
+        pref.setEndTime(end);
+        pref.setWeight(req.weight());
+        pref.setType(resolvedType);
+
         ProfessorPreference saved = preferenceRepository.save(pref);
-        return ResponseEntity.status(201).body(toResponse(saved));
+        return ResponseEntity.status(successStatus).body(toResponse(saved));
     }
 
     /** Deletar uma preferência. */
     @DeleteMapping("/{id}")
+    @Transactional
     public ResponseEntity<Void> delete(@PathVariable Long id) {
         if (!preferenceRepository.existsById(id)) {
             return ResponseEntity.notFound().build();
         }
         preferenceRepository.deleteById(id);
-        return ResponseEntity.ok().build();
+        return ResponseEntity.noContent().build();
     }
 
     // ====================== HELPERS ======================

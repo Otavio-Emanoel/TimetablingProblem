@@ -15,6 +15,14 @@ public interface ProfessorUnavailabilityRepository extends JpaRepository<Profess
         LocalTime endTime
     );
 
+    boolean existsByProfessorIdAndDayOfWeekAndStartTimeAndEndTimeAndIdNot(
+        Long professorId,
+        int dayOfWeek,
+        LocalTime startTime,
+        LocalTime endTime,
+        Long id
+    );
+
     void deleteByProfessorId(Long professorId);
 }
 

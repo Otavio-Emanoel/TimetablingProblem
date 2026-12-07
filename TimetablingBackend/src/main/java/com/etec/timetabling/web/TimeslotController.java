@@ -13,6 +13,7 @@ import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -34,10 +35,20 @@ public class TimeslotController {
         return timeslotService.list(shiftType);
     }
 
+    @GetMapping("/{id}")
+    public Timeslot get(@PathVariable Long id) {
+        return timeslotService.get(id);
+    }
+
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
     public Timeslot create(@Valid @RequestBody TimeslotRequest request) {
         return timeslotService.create(request);
+    }
+
+    @PutMapping("/{id}")
+    public Timeslot update(@PathVariable Long id, @Valid @RequestBody TimeslotRequest request) {
+        return timeslotService.update(id, request);
     }
 
     @PostMapping("/padrao")
@@ -49,6 +60,12 @@ public class TimeslotController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void delete(@PathVariable Long id) {
         timeslotService.delete(id);
+    }
+
+    @DeleteMapping("/turno/{shiftType}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void deleteByShift(@PathVariable ShiftType shiftType) {
+        timeslotService.deleteByShift(shiftType);
     }
 
     public record TimeslotRequest(
