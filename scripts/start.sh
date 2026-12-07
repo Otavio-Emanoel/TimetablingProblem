@@ -32,13 +32,12 @@ print_warning() {
     echo -e "${YELLOW}⚠${NC} $1"
 }
 
-SEED_MODE=""
+SEED_PRESET=""
 for arg in "$@"; do
     case "$arg" in
-        --seed) SEED_MODE="seed.js" ;;
-        --seed-simple) SEED_MODE="seed-simple.js" ;;
-        --seed-full) SEED_MODE="seed_full.js" ;;
-        --no-seed) SEED_MODE="none" ;;
+        --seed|--seed-oficial|--seed-full) SEED_PRESET="etec-oficial" ;;
+        --seed-simple) SEED_PRESET="simples" ;;
+        --no-seed) SEED_PRESET="none" ;;
     esac
 done
 
@@ -72,10 +71,11 @@ else
     print_status "Docker Compose disponível"
 fi
 
-if command_exists node; then
-    print_status "Node.js $(node -v) encontrado"
+if command_exists curl; then
+    print_status "curl encontrado (usado para healthcheck e seed)"
 else
-    print_warning "Node.js não encontrado localmente (necessário apenas para rodar scripts de seed fora do container)"
+    print_error "curl não encontrado. Instale curl para verificar saúde e popular o backend."
+    exit 1
 fi
 
 if command_exists java; then
@@ -108,27 +108,22 @@ until curl -fsS "http://localhost:${BACKEND_PORT}/api/health" >/dev/null 2>&1; d
 done
 print_status "Backend online e saudável!"
 
-# 5. Executar seed (opcional)
-if [ -z "$SEED_MODE" ]; then
+# 5. Executar seed (opcional, direto via REST API do backend)
+if [ -z "$SEED_PRESET" ]; then
     echo ""
-    read -p "Deseja executar o seed de dados? [s=padrão / f=completo / m=simples / n=não] (s/f/m/n): " -n 1 -r
+    read -p "Deseja executar o seed de dados? [o=etec-oficial (12 turmas / 33 profs) / s=simples (2 turmas) / n=não] (o/s/n): " -n 1 -r
     echo
     case "$REPLY" in
-        [Ss]) SEED_MODE="seed.js" ;;
-        [Ff]) SEED_MODE="seed_full.js" ;;
-        [Mm]) SEED_MODE="seed-simple.js" ;;
-        *) SEED_MODE="none" ;;
+        [OoFf]) SEED_PRESET="etec-oficial" ;;
+        [SsMm]) SEED_PRESET="simples" ;;
+        *) SEED_PRESET="none" ;;
     esac
 fi
 
-if [ "$SEED_MODE" != "none" ]; then
-    if command_exists node; then
-        echo "🌱 Executando scripts/$SEED_MODE..."
-        API_BASE="http://localhost:${BACKEND_PORT}" node "scripts/$SEED_MODE"
-        print_status "Seed ($SEED_MODE) executado com sucesso"
-    else
-        print_error "Node.js não encontrado. Pulando seed."
-    fi
+if [ "$SEED_PRESET" != "none" ]; then
+    echo "🌱 Aplicando preset '$SEED_PRESET' via http://localhost:${BACKEND_PORT}/api/seed/${SEED_PRESET}?reset=true ..."
+    curl -fsS -X POST "http://localhost:${BACKEND_PORT}/api/seed/${SEED_PRESET}?reset=true" >/dev/null
+    print_status "Seed ($SEED_PRESET) aplicado com sucesso"
 fi
 
 # 6. Resultado final
@@ -142,6 +137,7 @@ echo "   Frontend: http://localhost:3000"
 echo ""
 echo "📝 Comandos úteis:"
 echo "   Parar serviços:     ./scripts/stop.sh"
-echo "   Popular banco:      API_BASE=http://localhost:${BACKEND_PORT} node scripts/seed.js"
+echo "   Popular banco:      curl -X POST http://localhost:${BACKEND_PORT}/api/seed/etec-oficial?reset=true"
+echo "   Verificar E2E:      ./scripts/verify-e2e.sh http://localhost:${BACKEND_PORT}"
 echo "   Ver logs:           docker compose logs -f"
 echo "================================================================"

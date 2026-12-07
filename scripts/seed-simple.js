@@ -1,5 +1,7 @@
 /**
- * CLI wrapper que dispara o preset simplificado no backend Java (POST /api/seed/simples).
+ * CLI wrapper opcional que dispara o preset simplificado no backend Java:
+ * POST /api/seed/simples (2 turmas / 3 professores).
+ * Passe `--reset` para limpar dados anteriores antes de aplicar.
  */
 const API_BASE = process.env.API_BASE || process.env.API_BASE_URL || "http://localhost:8080";
 const reset = process.argv.includes("--reset");

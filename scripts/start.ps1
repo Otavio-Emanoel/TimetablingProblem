@@ -1,4 +1,9 @@
-# ETEC Timetabling (EtecFlow) - Script de Inicialização (Windows PowerShell)
+﻿# ETEC Timetabling (EtecFlow) - Script de Inicialização (Windows PowerShell)
+
+param(
+    [ValidateSet("", "oficial", "simples", "none")]
+    [string]$Seed = ""
+)
 
 $ErrorActionPreference = "Stop"
 
@@ -75,12 +80,7 @@ try {
     exit 1
 }
 
-if (Test-CommandExists node) {
-    $nodeVersion = node -v
-    Print-Status "Node.js $nodeVersion encontrado"
-} else {
-    Print-Warning "Node.js não encontrado localmente (opcional para seed)"
-}
+# Docker Compose garante disponibilidade de saúde no backend e frontend
 
 Write-Host ""
 Write-Host "🧹 Parando containers anteriores..." -ForegroundColor Cyan
@@ -114,23 +114,21 @@ if (-not $healthy) {
 }
 Print-Status "Backend online e saudável!"
 
-Write-Host ""
-$response = Read-Host "Deseja executar o seed de dados? (s=padrão / f=completo / m=simples / n=não)"
+$seedPreset = $null
+if ($Seed -eq "oficial") { $seedPreset = "etec-oficial" }
+elseif ($Seed -eq "simples") { $seedPreset = "simples" }
+elseif ($Seed -eq "none") { $seedPreset = $null }
+else {
+    Write-Host ""
+    $response = Read-Host "Deseja executar o seed de dados? (o=etec-oficial [12 turmas/33 profs] / s=simples [2 turmas] / n=não)"
+    if ($response -match "^[oOfF]$") { $seedPreset = "etec-oficial" }
+    elseif ($response -match "^[sSmM]$") { $seedPreset = "simples" }
+}
 
-$seedFile = $null
-if ($response -match "^[sS]$") { $seedFile = "scripts/seed.js" }
-elseif ($response -match "^[fF]$") { $seedFile = "scripts/seed_full.js" }
-elseif ($response -match "^[mM]$") { $seedFile = "scripts/seed-simple.js" }
-
-if ($seedFile) {
-    if (Test-CommandExists node) {
-        Write-Host "Executando $seedFile na porta $BackendPort..." -ForegroundColor Cyan
-        $env:API_BASE = "http://localhost:$BackendPort"
-        node $seedFile
-        Print-Status "Seed executado com sucesso"
-    } else {
-        Print-Error "Node.js não encontrado. Pulando seed."
-    }
+if ($seedPreset) {
+    Write-Host "Aplicando preset '$seedPreset' em http://localhost:$BackendPort/api/seed/$seedPreset`?reset=true ..." -ForegroundColor Cyan
+    Invoke-RestMethod -Method Post -Uri "http://localhost:$BackendPort/api/seed/$seedPreset`?reset=true" | Out-Null
+    Print-Status "Seed ($seedPreset) aplicado com sucesso"
 }
 
 Write-Host ""

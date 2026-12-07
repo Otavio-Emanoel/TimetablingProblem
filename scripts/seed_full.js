@@ -1,5 +1,7 @@
 /**
- * CLI wrapper que dispara o preset completo no backend Java (POST /api/seed/etec-oficial).
+ * CLI wrapper opcional que dispara o preset oficial completo no backend Java:
+ * POST /api/seed/etec-oficial (12 turmas / 33 professores).
+ * Passe `--reset` para limpar dados anteriores antes de aplicar.
  */
 const API_BASE = process.env.API_BASE || process.env.API_BASE_URL || "http://localhost:8080";
 const reset = process.argv.includes("--reset");
