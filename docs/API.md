@@ -118,7 +118,7 @@ O backend expõe uma API RESTful sob o prefixo `/api` (porta padrão `8080`). Op
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/solver/validar` | `200` | Validação rápida pré-solver de demandas vs. slots disponíveis. |
 | `GET` | `/api/solver/diagnostico` | `200` | Relatório estruturado (`ERROR`, `WARNING`, `INFO`) detectando demandas sem professor, gargalos de capacidade e excesso de carga. |
-| `POST` | `/api/solver/iniciar` | `202 / 400 / 409` | Inicia execução em background com opções opcionais: `{"maxAttempts":25,"seed":42,"preserveLocked":true,"optimizeWindows":true}`. |
+| `POST` | `/api/solver/iniciar` | `200 / 400 / 409` | Inicia execução em background com opções opcionais: `{"maxAttempts":25,"seed":42,"preserveLocked":true,"optimizeWindows":true}`. |
 | `POST` | `/api/solver/cancelar` | `200` | Solicita interrupção cooperativa da execução em andamento. |
 | `GET` | `/api/solver/status` | `200` | Retorna estado (`IDLE`, `RUNNING`, `COMPLETED`, `CANCELLED`, `ERROR`), `attempt`, `maxAttempts`, `elapsedMs`, `scheduled`, `unscheduled` e `details`. |
 
