@@ -8,6 +8,9 @@ import {
   Unavailability,
   GradeEntry,
   ProfessorPreference,
+  HealthResponse,
+  SeedPresetSummary,
+  ClassGradeSummaryItem,
 } from "@/types";
 
 export function getApiBaseUrl(): string {
@@ -39,4 +42,7 @@ export const api = {
   getUnavailability: () => fetchAPI<Unavailability[]>("unavailability"),
   getPreferences: () => fetchAPI<ProfessorPreference[]>("preferences"),
   getGrade: (classId: number) => fetchAPI<GradeEntry[]>(`grade/${classId}`),
+  getHealth: () => fetchAPI<HealthResponse>("health"),
+  getSeedPresets: () => fetchAPI<SeedPresetSummary[]>("seed/presets"),
+  getClassGradeSummaries: () => fetchAPI<ClassGradeSummaryItem[]>("grade/turmas/resumo"),
 };
