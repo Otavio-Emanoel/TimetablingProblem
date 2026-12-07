@@ -19,10 +19,10 @@ import lombok.Setter;
 @Table(
     name = "timeslot",
     indexes = {
-        @Index(name = "idx_timeslot_shift_day", columnList = "shiftType, dayOfWeek, startTime")
+        @Index(name = "idx_timeslot_shift_day", columnList = "shift_type, day_of_week, start_time")
     },
     uniqueConstraints = {
-        @UniqueConstraint(name = "uk_timeslot_day_time_shift", columnNames = {"dayOfWeek", "startTime", "endTime", "shiftType"})
+        @UniqueConstraint(name = "uk_timeslot_day_time_shift", columnNames = {"day_of_week", "start_time", "end_time", "shift_type"})
     }
 )
 @Getter
@@ -45,4 +45,17 @@ public class Timeslot {
     @Enumerated(EnumType.STRING)
     @Column(nullable = false)
     private ShiftType shiftType;
+
+    @Override
+    public final boolean equals(Object o) {
+        if (this == o) return true;
+        if (o == null || org.hibernate.Hibernate.getClass(this) != org.hibernate.Hibernate.getClass(o)) return false;
+        Timeslot other = (Timeslot) o;
+        return id != null && id.equals(other.id);
+    }
+
+    @Override
+    public final int hashCode() {
+        return org.hibernate.Hibernate.getClass(this).hashCode();
+    }
 }

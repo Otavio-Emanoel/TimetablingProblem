@@ -24,9 +24,11 @@ import com.etec.timetabling.web.GradeController.ProfessorGradeResponse;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -205,20 +207,29 @@ public class GradeService {
             }
         }
 
-        ctx.sourceEntry().setTimeslot(ctx.toSlot());
-        scheduleEntryRepository.save(ctx.sourceEntry());
-
         boolean swapped = false;
+        String msg;
         if (ctx.targetEntry() != null) {
-            ctx.targetEntry().setTimeslot(ctx.fromSlot());
+            var sourceSubject = ctx.sourceEntry().getSubject();
+            Set<Professor> sourceProfs = new HashSet<>(ctx.sourceEntry().getProfessors());
+            var targetSubject = ctx.targetEntry().getSubject();
+            Set<Professor> targetProfs = new HashSet<>(ctx.targetEntry().getProfessors());
+
+            // Troca conteúdo entre os dois slots sem violar a constraint única (class_group_id, timeslot_id)
+            ctx.sourceEntry().setSubject(targetSubject);
+            ctx.sourceEntry().setProfessors(targetProfs);
+            ctx.targetEntry().setSubject(sourceSubject);
+            ctx.targetEntry().setProfessors(sourceProfs);
+            scheduleEntryRepository.save(ctx.sourceEntry());
             scheduleEntryRepository.save(ctx.targetEntry());
             swapped = true;
+            msg = String.format("Aulas trocadas com sucesso: %s <-> %s",
+                sourceSubject.getName(), targetSubject.getName());
+        } else {
+            ctx.sourceEntry().setTimeslot(ctx.toSlot());
+            scheduleEntryRepository.save(ctx.sourceEntry());
+            msg = String.format("Aula de %s movida com sucesso", ctx.sourceEntry().getSubject().getName());
         }
-
-        String msg = swapped
-            ? String.format("Aulas trocadas com sucesso: %s <-> %s",
-                ctx.sourceEntry().getSubject().getName(), ctx.targetEntry().getSubject().getName())
-            : String.format("Aula de %s movida com sucesso", ctx.sourceEntry().getSubject().getName());
 
         return new MoveGradeEntryResponse(swapped, msg);
     }

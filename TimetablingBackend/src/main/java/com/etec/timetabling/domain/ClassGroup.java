@@ -34,4 +34,17 @@ public class ClassGroup {
     @Enumerated(EnumType.STRING)
     @Column(nullable = false)
     private ShiftType shiftType;
+
+    @Override
+    public final boolean equals(Object o) {
+        if (this == o) return true;
+        if (o == null || org.hibernate.Hibernate.getClass(this) != org.hibernate.Hibernate.getClass(o)) return false;
+        ClassGroup other = (ClassGroup) o;
+        return id != null && id.equals(other.id);
+    }
+
+    @Override
+    public final int hashCode() {
+        return org.hibernate.Hibernate.getClass(this).hashCode();
+    }
 }

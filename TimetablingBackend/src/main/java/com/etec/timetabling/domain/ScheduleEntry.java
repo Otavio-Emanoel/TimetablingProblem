@@ -24,8 +24,10 @@ import lombok.Setter;
     indexes = {
         @Index(name = "idx_sched_class_group", columnList = "class_group_id"),
         @Index(name = "idx_sched_timeslot", columnList = "timeslot_id"),
-        @Index(name = "idx_sched_subject", columnList = "subject_id"),
-        @Index(name = "idx_sched_class_slot", columnList = "class_group_id, timeslot_id")
+        @Index(name = "idx_sched_subject", columnList = "subject_id")
+    },
+    uniqueConstraints = {
+        @UniqueConstraint(name = "uk_schedule_entry_class_timeslot", columnNames = {"class_group_id", "timeslot_id"})
     }
 )
 @Getter
