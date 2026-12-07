@@ -2,6 +2,7 @@ package com.etec.timetabling.web;
 
 import com.etec.timetabling.service.GradeAuditService;
 import com.etec.timetabling.service.GradeService;
+import com.etec.timetabling.service.SolverCoordinatorService;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
@@ -19,6 +20,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
 
 @RestController
 @RequestMapping("/api/grade")
@@ -26,10 +28,16 @@ public class GradeController {
 
     private final GradeService gradeService;
     private final GradeAuditService gradeAuditService;
+    private final SolverCoordinatorService solverCoordinatorService;
 
-    public GradeController(GradeService gradeService, GradeAuditService gradeAuditService) {
+    public GradeController(
+        GradeService gradeService,
+        GradeAuditService gradeAuditService,
+        SolverCoordinatorService solverCoordinatorService
+    ) {
         this.gradeService = gradeService;
         this.gradeAuditService = gradeAuditService;
+        this.solverCoordinatorService = solverCoordinatorService;
     }
 
     @GetMapping("/{classGroupId}")
@@ -64,6 +72,7 @@ public class GradeController {
 
     @PostMapping("/mover")
     public MoveGradeEntryResponse moveOrSwapEntry(@Valid @RequestBody MoveGradeEntryRequest request) {
+        assertSolverNotRunning();
         return gradeService.moveOrSwapEntry(request);
     }
 
@@ -75,7 +84,17 @@ public class GradeController {
     @DeleteMapping
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void clearAllGrades() {
+        assertSolverNotRunning();
         gradeService.clearAllGrades();
+    }
+
+    private void assertSolverNotRunning() {
+        if (solverCoordinatorService.isRunning()) {
+            throw new ResponseStatusException(
+                HttpStatus.CONFLICT,
+                "Nao e possivel alterar a grade enquanto o solver esta em execucao"
+            );
+        }
     }
 
     public record GradeEntryResponse(

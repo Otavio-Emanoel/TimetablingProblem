@@ -8,13 +8,15 @@ import com.etec.timetabling.domain.ProfessorPreference;
 import com.etec.timetabling.domain.ProfessorUnavailability;
 import com.etec.timetabling.domain.ScheduleEntry;
 import com.etec.timetabling.domain.ShiftType;
+import com.etec.timetabling.domain.Subject;
 import com.etec.timetabling.domain.Timeslot;
 import com.etec.timetabling.repository.DemandRepository;
 import com.etec.timetabling.repository.ProfessorPreferenceRepository;
 import com.etec.timetabling.repository.ProfessorUnavailabilityRepository;
 import com.etec.timetabling.repository.ScheduleEntryRepository;
 import com.etec.timetabling.repository.TimeslotRepository;
-
+import jakarta.persistence.EntityManager;
+import java.time.Duration;
 import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -27,21 +29,23 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
-
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * Motor de geração de grade horária com:
  * <ul>
- * <li>Randomização — cada execução gera uma grade diferente</li>
+ * <li>Leitura e gravação em transações curtas (sem segurar locks durante o cálculo)</li>
+ * <li>Randomização controlada e cancelamento cooperativo</li>
  * <li>Preferências de professores (soft-constraints com peso)</li>
- * <li>Backtracking local — tenta re-alocar quando fica preso</li>
+ * <li>Backtracking local e fase de reparo</li>
  * <li>Relatório detalhado de conflitos para aulas não alocadas</li>
- * <li>Múltiplas tentativas automáticas para maximizar alocação</li>
  * </ul>
  */
 @Service
@@ -52,8 +56,8 @@ public class SolverService {
     private static final LocalTime LUNCH_START = LocalTime.of(12, 30);
     private static final LocalTime LUNCH_END = LocalTime.of(13, 30);
 
-    /** Número de tentativas completas que o solver faz, selecionando a melhor. */
-    private static final int MAX_ATTEMPTS = 25;
+    /** Número padrão de tentativas completas que o solver faz, selecionando a melhor. */
+    public static final int DEFAULT_MAX_ATTEMPTS = 25;
 
     /** Profundidade máxima de backtracking por unidade falhada. */
     private static final int BACKTRACK_DEPTH = 20;
@@ -63,21 +67,69 @@ public class SolverService {
     private final TimeslotRepository timeslotRepository;
     private final ProfessorUnavailabilityRepository unavailabilityRepository;
     private final ProfessorPreferenceRepository preferenceRepository;
+    private final EntityManager entityManager;
+    private final TransactionTemplate readTx;
+    private final TransactionTemplate writeTx;
 
     public SolverService(
             DemandRepository demandRepository,
             ScheduleEntryRepository scheduleEntryRepository,
             TimeslotRepository timeslotRepository,
             ProfessorUnavailabilityRepository unavailabilityRepository,
-            ProfessorPreferenceRepository preferenceRepository) {
+            ProfessorPreferenceRepository preferenceRepository,
+            EntityManager entityManager,
+            PlatformTransactionManager transactionManager) {
         this.demandRepository = demandRepository;
         this.scheduleEntryRepository = scheduleEntryRepository;
         this.timeslotRepository = timeslotRepository;
         this.unavailabilityRepository = unavailabilityRepository;
         this.preferenceRepository = preferenceRepository;
+        this.entityManager = entityManager;
+        this.readTx = new TransactionTemplate(transactionManager);
+        this.readTx.setReadOnly(true);
+        this.writeTx = new TransactionTemplate(transactionManager);
     }
 
-    // ========================= RECORDS =========================
+    // ========================= SNAPSHOTS & RECORDS =========================
+
+    private record ProfSnap(long id, String name) {
+    }
+
+    private record ClassSnap(long id, String name, ShiftType shiftType) {
+    }
+
+    private record SlotSnap(long id, int dayOfWeek, LocalTime startTime, LocalTime endTime, ShiftType shiftType) {
+    }
+
+    private record DemandSnap(
+            long id,
+            long subjectId,
+            String subjectName,
+            ClassSnap classGroup,
+            List<ProfSnap> professors,
+            int quantityPerWeek,
+            boolean allowDoubleLesson) {
+    }
+
+    private record UnavailSnap(long professorId, int dayOfWeek, LocalTime startTime, LocalTime endTime) {
+    }
+
+    private record PrefSnap(
+            long professorId,
+            Long subjectId,
+            int dayOfWeek,
+            LocalTime startTime,
+            LocalTime endTime,
+            int weight,
+            PreferenceType type) {
+    }
+
+    private record SolverInput(
+            List<DemandSnap> demands,
+            List<SlotSnap> timeslots,
+            List<UnavailSnap> unavailabilities,
+            List<PrefSnap> preferences) {
+    }
 
     private record TimeBlock(int dayOfWeek, LocalTime startTime, LocalTime endTime) {
         boolean overlaps(int day, LocalTime start, LocalTime end) {
@@ -87,20 +139,34 @@ public class SolverService {
         }
     }
 
-    private record SlotPair(Timeslot first, Timeslot second) {
+    private record SlotPair(SlotSnap first, SlotSnap second) {
+    }
+
+    private record PlacedEntry(
+            SlotSnap slot,
+            ClassSnap classGroup,
+            long subjectId,
+            String subjectName,
+            List<ProfSnap> professors) {
     }
 
     private static class SchedulingUnit {
-        final Demand demand;
-        final ClassGroup classGroup;
-        final List<Professor> professors;
-        final List<Timeslot> eligibleSlots;
+        final long subjectId;
+        final String subjectName;
+        final ClassSnap classGroup;
+        final List<ProfSnap> professors;
+        final List<SlotSnap> eligibleSlots;
         final boolean isDouble;
 
-        SchedulingUnit(Demand demand, ClassGroup classGroup,
-                List<Professor> professors, List<Timeslot> eligibleSlots,
+        SchedulingUnit(
+                long subjectId,
+                String subjectName,
+                ClassSnap classGroup,
+                List<ProfSnap> professors,
+                List<SlotSnap> eligibleSlots,
                 boolean isDouble) {
-            this.demand = demand;
+            this.subjectId = subjectId;
+            this.subjectName = subjectName;
             this.classGroup = classGroup;
             this.professors = professors;
             this.eligibleSlots = eligibleSlots;
@@ -123,61 +189,60 @@ public class SolverService {
 
     // ========================= SOLVER PRINCIPAL =========================
 
-    @Transactional
     public SolverResult solve() {
+        return solve(null, null);
+    }
+
+    public SolverResult solve(AtomicBoolean cancelRequested, BiConsumer<Integer, Integer> progressCallback) {
         log.info("========================================");
         log.info("          SOLVER INICIANDO              ");
         log.info("========================================");
 
-        // 1. Limpar grade anterior
-        long previousCount = scheduleEntryRepository.count();
-        scheduleEntryRepository.deleteAll();
-        scheduleEntryRepository.flush();
-        log.info("Removidas {} entradas anteriores", previousCount);
-
-        // 2. Carregar dados
-        List<Demand> allDemands = demandRepository.findAll();
-        List<Timeslot> allTimeslots = timeslotRepository.findAll();
-        List<ProfessorUnavailability> allUnavailabilities = unavailabilityRepository.findAll();
-        List<ProfessorPreference> allPreferences = preferenceRepository.findAll();
-
-        for (Demand d : allDemands) {
-            d.getProfessors().size(); // force-init lazy
+        SolverInput input = readTx.execute(status -> loadSolverInput());
+        if (input == null) {
+            return new SolverResult(0, 0, "Falha ao carregar dados do solver.");
         }
+
+        List<DemandSnap> allDemands = input.demands();
+        List<SlotSnap> allTimeslots = input.timeslots();
+        List<UnavailSnap> allUnavailabilities = input.unavailabilities();
+        List<PrefSnap> allPreferences = input.preferences();
 
         log.info("Dados: {} demandas, {} timeslots, {} indisponibilidades, {} preferências",
                 allDemands.size(), allTimeslots.size(),
                 allUnavailabilities.size(), allPreferences.size());
 
-        // 3. Validações
+        // Validações
         if (allDemands.isEmpty()) {
+            writeTx.executeWithoutResult(status -> clearScheduleEntries());
             return new SolverResult(0, 0, "Nenhuma demanda cadastrada.");
         }
         if (allTimeslots.isEmpty()) {
-            int total = allDemands.stream().mapToInt(Demand::getQuantityPerWeek).sum();
+            writeTx.executeWithoutResult(status -> clearScheduleEntries());
+            int total = allDemands.stream().mapToInt(DemandSnap::quantityPerWeek).sum();
             return new SolverResult(0, total, "Nenhum timeslot cadastrado.");
         }
 
-        // 4. Indexar timeslots por turno
-        Map<ShiftType, List<Timeslot>> timeslotsByShift = allTimeslots.stream()
-                .sorted(Comparator.comparingInt(Timeslot::getDayOfWeek)
-                        .thenComparing(Timeslot::getStartTime))
-                .collect(Collectors.groupingBy(Timeslot::getShiftType));
+        // Indexar timeslots por turno
+        Map<ShiftType, List<SlotSnap>> timeslotsByShift = allTimeslots.stream()
+                .sorted(Comparator.comparingInt(SlotSnap::dayOfWeek)
+                        .thenComparing(SlotSnap::startTime))
+                .collect(Collectors.groupingBy(SlotSnap::shiftType));
 
         for (var e : timeslotsByShift.entrySet()) {
             log.info("  Turno {}: {} slots", e.getKey(), e.getValue().size());
         }
 
-        // 5. Pré-computar pares consecutivos (aula dupla)
+        // Pré-computar pares consecutivos (aula dupla)
         Map<ShiftType, List<SlotPair>> consecutivePairsByShift = new HashMap<>();
         for (var entry : timeslotsByShift.entrySet()) {
-            List<Timeslot> slots = entry.getValue();
+            List<SlotSnap> slots = entry.getValue();
             List<SlotPair> pairs = new ArrayList<>();
             for (int i = 0; i < slots.size() - 1; i++) {
-                Timeslot a = slots.get(i);
-                Timeslot b = slots.get(i + 1);
-                if (a.getDayOfWeek() == b.getDayOfWeek()
-                        && a.getEndTime().equals(b.getStartTime())) {
+                SlotSnap a = slots.get(i);
+                SlotSnap b = slots.get(i + 1);
+                if (a.dayOfWeek() == b.dayOfWeek()
+                        && a.endTime().equals(b.startTime())) {
                     pairs.add(new SlotPair(a, b));
                 }
             }
@@ -185,46 +250,54 @@ public class SolverService {
             log.info("  Turno {}: {} pares consecutivos", entry.getKey(), pairs.size());
         }
 
-        // 6. Expandir indisponibilidades (dayOfWeek=0 → todos os dias úteis)
+        // Expandir indisponibilidades (dayOfWeek=0 → todos os dias 1..7)
         Map<Long, List<TimeBlock>> unavailByProf = buildUnavailabilityMap(allUnavailabilities);
 
-        // 7. Indexar preferências por professor
-        Map<Long, List<ProfessorPreference>> prefsByProf = allPreferences.stream()
-                .collect(Collectors.groupingBy(p -> p.getProfessor().getId()));
+        // Indexar preferências por professor
+        Map<Long, List<PrefSnap>> prefsByProf = allPreferences.stream()
+                .collect(Collectors.groupingBy(PrefSnap::professorId));
         log.info("  {} professores com preferências cadastradas", prefsByProf.size());
 
-        // 8. Criar unidades de agendamento
+        // Pressão de demanda por professor
         Map<Long, Integer> profDemandPressure = new HashMap<>();
-        for (Demand d : allDemands) {
-            for (Professor p : d.getProfessors()) {
-                profDemandPressure.merge(p.getId(), d.getQuantityPerWeek(), Integer::sum);
+        for (DemandSnap d : allDemands) {
+            for (ProfSnap p : d.professors()) {
+                profDemandPressure.merge(p.id(), d.quantityPerWeek(), Integer::sum);
             }
         }
 
         UnitBuildResult buildResult = buildSchedulingUnits(allDemands, timeslotsByShift);
         List<SchedulingUnit> allUnits = buildResult.units();
         int skippedLessons = buildResult.skippedLessons();
-        int totalLessons = allDemands.stream().mapToInt(Demand::getQuantityPerWeek).sum();
+        int totalLessons = allDemands.stream().mapToInt(DemandSnap::quantityPerWeek).sum();
 
         log.info("Total: {} aulas a alocar ({} unidades, {} aulas ignoradas por falta de professor/timeslot)",
                 totalLessons, allUnits.size(), skippedLessons);
 
         if (allUnits.isEmpty()) {
+            writeTx.executeWithoutResult(status -> clearScheduleEntries());
             String msg = skippedLessons > 0
                     ? String.format("Nenhuma unidade válida para alocar (%d aula(s) sem professor ou turno sem horários).", skippedLessons)
                     : "Nenhuma aula a alocar.";
             return new SolverResult(0, totalLessons, msg);
         }
 
-        // 9. MÚLTIPLAS TENTATIVAS — seleciona a melhor grade gerada
+        // Múltiplas tentativas sem segurar transação no banco
         AttemptResult bestAttempt = null;
 
-        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-            Random rng = new Random(); // seed diferente a cada tentativa
+        for (int attempt = 1; attempt <= DEFAULT_MAX_ATTEMPTS; attempt++) {
+            if (cancelRequested != null && cancelRequested.get()) {
+                return new SolverResult(0, totalLessons, "Execução cancelada pelo usuário.");
+            }
 
+            Random rng = new Random();
             AttemptResult result = runSingleAttempt(
                     allUnits, skippedLessons, profDemandPressure, unavailByProf, prefsByProf,
                     consecutivePairsByShift, timeslotsByShift, rng);
+
+            if (progressCallback != null) {
+                progressCallback.accept(attempt, DEFAULT_MAX_ATTEMPTS);
+            }
 
             log.info("  Tentativa {}: {} alocadas, {} não alocadas",
                     attempt, result.scheduled, result.unscheduled);
@@ -239,17 +312,19 @@ public class SolverService {
                 bestAttempt = result;
             }
 
-            // Se alocou tudo sem nenhuma janela ociosa, ou após 8 tentativas completas sem pendências, para
             if (result.unscheduled == 0 && (result.totalWindows == 0 || attempt >= 8)) {
                 log.info("  Tentativa {} otimizada ({} janelas)! Parando.", attempt, bestAttempt.totalWindows);
                 break;
             }
         }
 
-        // 10. Salvar a melhor tentativa
-        scheduleEntryRepository.saveAll(bestAttempt.entries);
+        if (cancelRequested != null && cancelRequested.get()) {
+            return new SolverResult(0, totalLessons, "Execução cancelada pelo usuário.");
+        }
 
-        // 11. Relatório detalhado
+        final AttemptResult finalBest = bestAttempt;
+        writeTx.executeWithoutResult(status -> persistEntries(finalBest.entries()));
+
         String details = buildReport(bestAttempt);
 
         log.info("========================================");
@@ -275,12 +350,76 @@ public class SolverService {
         return new SolverResult(bestAttempt.scheduled, bestAttempt.unscheduled, details);
     }
 
+    private SolverInput loadSolverInput() {
+        List<DemandSnap> demands = demandRepository.findAll().stream()
+                .map(d -> new DemandSnap(
+                        d.getId(),
+                        d.getSubject().getId(),
+                        d.getSubject().getName(),
+                        new ClassSnap(
+                                d.getSubject().getClassGroup().getId(),
+                                d.getSubject().getClassGroup().getName(),
+                                d.getSubject().getClassGroup().getShiftType()),
+                        d.getProfessors().stream()
+                                .map(p -> new ProfSnap(p.getId(), p.getName()))
+                                .toList(),
+                        d.getQuantityPerWeek(),
+                        d.isAllowDoubleLesson()))
+                .toList();
+
+        List<SlotSnap> timeslots = timeslotRepository.findAll().stream()
+                .map(t -> new SlotSnap(t.getId(), t.getDayOfWeek(), t.getStartTime(), t.getEndTime(), t.getShiftType()))
+                .toList();
+
+        List<UnavailSnap> unavailabilities = unavailabilityRepository.findAll().stream()
+                .map(u -> new UnavailSnap(u.getProfessor().getId(), u.getDayOfWeek(), u.getStartTime(), u.getEndTime()))
+                .toList();
+
+        List<PrefSnap> preferences = preferenceRepository.findAll().stream()
+                .map(p -> new PrefSnap(
+                        p.getProfessor().getId(),
+                        p.getSubject() != null ? p.getSubject().getId() : null,
+                        p.getDayOfWeek(),
+                        p.getStartTime(),
+                        p.getEndTime(),
+                        p.getWeight(),
+                        p.getType()))
+                .toList();
+
+        return new SolverInput(demands, timeslots, unavailabilities, preferences);
+    }
+
+    private void clearScheduleEntries() {
+        long previousCount = scheduleEntryRepository.count();
+        scheduleEntryRepository.deleteAll();
+        scheduleEntryRepository.flush();
+        log.info("Removidas {} entradas anteriores", previousCount);
+    }
+
+    private void persistEntries(List<PlacedEntry> placedEntries) {
+        clearScheduleEntries();
+        List<ScheduleEntry> toSave = new ArrayList<>(placedEntries.size());
+        for (PlacedEntry pe : placedEntries) {
+            ScheduleEntry entry = new ScheduleEntry();
+            entry.setTimeslot(entityManager.getReference(Timeslot.class, pe.slot().id()));
+            entry.setClassGroup(entityManager.getReference(ClassGroup.class, pe.classGroup().id()));
+            entry.setSubject(entityManager.getReference(Subject.class, pe.subjectId()));
+            Set<Professor> profRefs = new HashSet<>();
+            for (ProfSnap p : pe.professors()) {
+                profRefs.add(entityManager.getReference(Professor.class, p.id()));
+            }
+            entry.setProfessors(profRefs);
+            toSave.add(entry);
+        }
+        scheduleEntryRepository.saveAll(toSave);
+    }
+
     // ========================= TENTATIVA ÚNICA =========================
 
     private record AttemptResult(
             int scheduled,
             int unscheduled,
-            List<ScheduleEntry> entries,
+            List<PlacedEntry> entries,
             Map<String, Long> perClassCount,
             List<ConflictReason> conflicts,
             int preferencesRespected,
@@ -296,15 +435,14 @@ public class SolverService {
             int skippedLessons,
             Map<Long, Integer> profDemandPressure,
             Map<Long, List<TimeBlock>> unavailByProf,
-            Map<Long, List<ProfessorPreference>> prefsByProf,
+            Map<Long, List<PrefSnap>> prefsByProf,
             Map<ShiftType, List<SlotPair>> consecutivePairsByShift,
-            Map<ShiftType, List<Timeslot>> timeslotsByShift,
+            Map<ShiftType, List<SlotSnap>> timeslotsByShift,
             Random rng) {
 
-        // Agrupar por turma
         Map<Long, List<SchedulingUnit>> unitsByClass = new LinkedHashMap<>();
         for (SchedulingUnit unit : allUnits) {
-            unitsByClass.computeIfAbsent(unit.classGroup.getId(), k -> new ArrayList<>())
+            unitsByClass.computeIfAbsent(unit.classGroup.id(), k -> new ArrayList<>())
                     .add(unit);
         }
 
@@ -314,13 +452,12 @@ public class SolverService {
             mrvRank.put(unit, countAvailableSlots(unit, unavailByProf) + rng.nextInt(5));
         }
 
-        // Ordenar internamente com jitter pré-computado para variar resultado
         for (List<SchedulingUnit> group : unitsByClass.values()) {
             group.sort(Comparator
-                    .comparing((SchedulingUnit u) -> !u.isDouble) // doubles primeiro
+                    .comparing((SchedulingUnit u) -> !u.isDouble)
                     .thenComparingInt(u -> mrvRank.getOrDefault(u, 0))
                     .thenComparing(Comparator.comparingInt((SchedulingUnit u) -> u.professors.stream()
-                            .mapToInt(p -> profDemandPressure.getOrDefault(p.getId(), 0))
+                            .mapToInt(p -> profDemandPressure.getOrDefault(p.id(), 0))
                             .max().orElse(0)).reversed()));
         }
 
@@ -350,7 +487,7 @@ public class SolverService {
 
         int scheduled = 0;
         int unscheduled = skippedLessons;
-        List<ScheduleEntry> entries = new ArrayList<>();
+        List<PlacedEntry> entries = new ArrayList<>();
         List<ConflictReason> conflicts = new ArrayList<>();
         List<SchedulingUnit> failedUnits = new ArrayList<>();
 
@@ -361,15 +498,14 @@ public class SolverService {
                         unavailByProf, prefsByProf, subjectDayCount,
                         classGroupDayCount,
                         consecutivePairsByShift.getOrDefault(
-                                unit.classGroup.getShiftType(), List.of()),
+                                unit.classGroup.shiftType(), List.of()),
                         entries, rng);
 
                 if (placed) {
                     scheduled += 2;
                 } else {
-                    // Fallback: tentar como duas aulas simples
                     for (int i = 0; i < 2; i++) {
-                        Timeslot slot = findBestSingleSlot(
+                        SlotSnap slot = findBestSingleSlot(
                                 unit, classGroupBlocks, professorBlocks,
                                 unavailByProf, prefsByProf,
                                 subjectDayCount, classGroupDayCount, rng);
@@ -378,7 +514,6 @@ public class SolverService {
                                     subjectDayCount, classGroupDayCount, entries);
                             scheduled++;
                         } else {
-                            // BACKTRACKING: tentar desalocar uma aula existente
                             boolean recovered = tryBacktrack(
                                     unit, classGroupBlocks, professorBlocks,
                                     unavailByProf, prefsByProf,
@@ -389,8 +524,8 @@ public class SolverService {
                             } else {
                                 unscheduled++;
                                 SchedulingUnit failedSingle = new SchedulingUnit(
-                                        unit.demand, unit.classGroup, unit.professors,
-                                        unit.eligibleSlots, false);
+                                        unit.subjectId, unit.subjectName, unit.classGroup,
+                                        unit.professors, unit.eligibleSlots, false);
                                 failedUnits.add(failedSingle);
                                 conflicts.add(analyzeConflict(
                                         unit, classGroupBlocks, professorBlocks,
@@ -400,7 +535,7 @@ public class SolverService {
                     }
                 }
             } else {
-                Timeslot bestSlot = findBestSingleSlot(
+                SlotSnap bestSlot = findBestSingleSlot(
                         unit, classGroupBlocks, professorBlocks,
                         unavailByProf, prefsByProf,
                         subjectDayCount, classGroupDayCount, rng);
@@ -410,7 +545,6 @@ public class SolverService {
                             subjectDayCount, classGroupDayCount, entries);
                     scheduled++;
                 } else {
-                    // BACKTRACKING
                     boolean recovered = tryBacktrack(
                             unit, classGroupBlocks, professorBlocks,
                             unavailByProf, prefsByProf,
@@ -429,15 +563,13 @@ public class SolverService {
             }
         }
 
-        // ========================= REPAIR PHASE =========================
-        // Após a passada greedy, tenta alocar units que falharam (estado pode ter mudado)
+        // Repair Phase
         if (!failedUnits.isEmpty()) {
             for (int repairPass = 0; repairPass < 5 && !failedUnits.isEmpty(); repairPass++) {
                 Collections.shuffle(failedUnits, rng);
                 List<SchedulingUnit> stillFailed = new ArrayList<>();
                 for (SchedulingUnit failedUnit : failedUnits) {
-                    // Tentar alocação simples (estado pode ter mudado)
-                    Timeslot slot = findBestSingleSlot(
+                    SlotSnap slot = findBestSingleSlot(
                             failedUnit, classGroupBlocks, professorBlocks,
                             unavailByProf, prefsByProf,
                             subjectDayCount, classGroupDayCount, rng);
@@ -448,7 +580,6 @@ public class SolverService {
                         unscheduled--;
                         continue;
                     }
-                    // Tentar backtracking agressivo
                     boolean recovered = tryBacktrack(
                             failedUnit, classGroupBlocks, professorBlocks,
                             unavailByProf, prefsByProf,
@@ -463,21 +594,18 @@ public class SolverService {
                 }
                 failedUnits = stillFailed;
             }
-            // Atualizar lista de conflitos com os que realmente falharam
             conflicts.clear();
             for (SchedulingUnit failedUnit : failedUnits) {
                 conflicts.add(analyzeConflict(failedUnit, classGroupBlocks, professorBlocks, unavailByProf));
             }
         }
 
-        // Contagem final de preferências sobre as entradas efetivamente alocadas
         int prefsTotal = prefsByProf.values().stream().mapToInt(List::size).sum();
         int prefsRespected = prefsTotal > 0 ? countPreferencesMatched(entries, prefsByProf) : 0;
 
-        // Contagem por turma
         Map<String, Long> perClassCount = entries.stream()
                 .collect(Collectors.groupingBy(
-                        e -> e.getClassGroup().getName(), Collectors.counting()));
+                        e -> e.classGroup().name(), Collectors.counting()));
 
         int totalWindows = calculateTotalProfessorWindows(professorBlocks);
 
@@ -506,14 +634,14 @@ public class SolverService {
     }
 
     static long effectiveGapMinutes(LocalTime endCurrent, LocalTime startNext) {
-        long total = java.time.Duration.between(endCurrent, startNext).toMinutes();
+        long total = Duration.between(endCurrent, startNext).toMinutes();
         if (total <= 0) {
             return 0;
         }
         LocalTime overlapStart = endCurrent.isAfter(LUNCH_START) ? endCurrent : LUNCH_START;
         LocalTime overlapEnd = startNext.isBefore(LUNCH_END) ? startNext : LUNCH_END;
         long lunchOverlap = overlapStart.isBefore(overlapEnd)
-                ? java.time.Duration.between(overlapStart, overlapEnd).toMinutes()
+                ? Duration.between(overlapStart, overlapEnd).toMinutes()
                 : 0;
         return Math.max(0, total - lunchOverlap);
     }
@@ -528,92 +656,65 @@ public class SolverService {
 
     // ========================= BACKTRACKING =========================
 
-    /**
-     * Tenta desalocar uma aula existente para abrir espaço para esta unidade.
-     * Estratégia melhorada:
-     * 1. Ao remover a vítima, tenta QUALQUER slot elegível para a unit
-     *    (não apenas o slot específico da vítima).
-     * 2. Usa os timeslots corretos do turno da VÍTIMA para realocá-la.
-     * 3. Tenta cadeia de 2 níveis: remove vítima → aloca unit → realoca vítima.
-     */
     private boolean tryBacktrack(
             SchedulingUnit unit,
             Map<Long, List<TimeBlock>> classGroupBlocks,
             Map<Long, List<TimeBlock>> professorBlocks,
             Map<Long, List<TimeBlock>> unavailByProf,
-            Map<Long, List<ProfessorPreference>> prefsByProf,
+            Map<Long, List<PrefSnap>> prefsByProf,
             Map<String, Integer> subjectDayCount,
             Map<String, Integer> classGroupDayCount,
-            List<ScheduleEntry> entries,
-            Map<ShiftType, List<Timeslot>> timeslotsByShift,
+            List<PlacedEntry> entries,
+            Map<ShiftType, List<SlotSnap>> timeslotsByShift,
             Random rng) {
 
-        Long cgId = unit.classGroup.getId();
+        long cgId = unit.classGroup.id();
 
-        // Candidatas: entradas que bloqueiam a unit (mesma turma ou mesmo professor)
-        List<ScheduleEntry> candidates = new ArrayList<>();
-        for (ScheduleEntry entry : entries) {
-            boolean blocksUnit = false;
-
-            // Se a entry é da mesma turma, o slot está ocupado para a turma
-            if (entry.getClassGroup().getId().equals(cgId)) {
-                blocksUnit = true;
-            }
-
-            // Se a entry usa um dos mesmos professores
+        List<PlacedEntry> candidates = new ArrayList<>();
+        for (PlacedEntry entry : entries) {
+            boolean blocksUnit = entry.classGroup().id() == cgId;
             if (!blocksUnit) {
-                for (Professor unitProf : unit.professors) {
-                    if (entry.getProfessors().stream()
-                            .anyMatch(ep -> ep.getId().equals(unitProf.getId()))) {
+                for (ProfSnap unitProf : unit.professors) {
+                    if (entry.professors().stream().anyMatch(ep -> ep.id() == unitProf.id())) {
                         blocksUnit = true;
                         break;
                     }
                 }
             }
-
             if (blocksUnit) {
                 candidates.add(entry);
             }
         }
 
-        if (candidates.isEmpty())
+        if (candidates.isEmpty()) {
             return false;
+        }
 
-        // Embaralhar para variar tentativas
         Collections.shuffle(candidates, rng);
 
         int tried = 0;
-        for (ScheduleEntry victim : candidates) {
-            if (tried >= BACKTRACK_DEPTH)
+        for (PlacedEntry victim : candidates) {
+            if (tried >= BACKTRACK_DEPTH) {
                 break;
+            }
             tried++;
 
-            Timeslot victimSlot = victim.getTimeslot();
-
-            // ★ FIX: Eligible slots CORRETOS para a vítima (baseado no turno da turma da VÍTIMA)
-            List<Timeslot> victimEligible = timeslotsByShift.getOrDefault(
-                    victim.getClassGroup().getShiftType(), List.of());
-
-            // Construir unidade fictícia para a vítima
-            Demand victimDemand = new Demand();
-            victimDemand.setSubject(victim.getSubject());
-            victimDemand.setQuantityPerWeek(1);
-            victimDemand.setProfessors(new HashSet<>(victim.getProfessors()));
-            victimDemand.setAllowDoubleLesson(false);
+            SlotSnap victimSlot = victim.slot();
+            List<SlotSnap> victimEligible = timeslotsByShift.getOrDefault(
+                    victim.classGroup().shiftType(), List.of());
 
             SchedulingUnit victimUnit = new SchedulingUnit(
-                    victimDemand,
-                    victim.getClassGroup(),
-                    new ArrayList<>(victim.getProfessors()),
+                    victim.subjectId(),
+                    victim.subjectName(),
+                    victim.classGroup(),
+                    victim.professors(),
                     victimEligible,
                     false);
 
-            // Remover temporariamente a vítima
             removeEntry(victim, classGroupBlocks, professorBlocks,
                     subjectDayCount, classGroupDayCount, entries);
 
-            // ★ FIX: Tentar encontrar QUALQUER slot para a unit (não apenas o da vítima)
-            Timeslot slotForUnit = findBestSingleSlot(
+            SlotSnap slotForUnit = findBestSingleSlot(
                     unit, classGroupBlocks, professorBlocks,
                     unavailByProf, prefsByProf,
                     subjectDayCount, classGroupDayCount, rng);
@@ -622,8 +723,7 @@ public class SolverService {
                 placeEntry(slotForUnit, unit, classGroupBlocks, professorBlocks,
                         subjectDayCount, classGroupDayCount, entries);
 
-                // Tentar realocar a vítima em outro slot
-                Timeslot newSlotForVictim = findBestSingleSlot(
+                SlotSnap newSlotForVictim = findBestSingleSlot(
                         victimUnit, classGroupBlocks, professorBlocks,
                         unavailByProf, prefsByProf,
                         subjectDayCount, classGroupDayCount, rng);
@@ -632,16 +732,14 @@ public class SolverService {
                     placeEntry(newSlotForVictim, victimUnit, classGroupBlocks,
                             professorBlocks, subjectDayCount, classGroupDayCount,
                             entries);
-                    return true; // Sucesso! Re-alocou ambas
+                    return true;
                 } else {
-                    // Falhou — desfazer: remover a nova e re-inserir a vítima
                     removeLastEntry(entries, classGroupBlocks, professorBlocks,
                             subjectDayCount, classGroupDayCount);
                     placeEntry(victimSlot, victimUnit, classGroupBlocks, professorBlocks,
                             subjectDayCount, classGroupDayCount, entries);
                 }
             } else {
-                // Não conseguiu alocar — re-inserir vítima
                 placeEntry(victimSlot, victimUnit, classGroupBlocks, professorBlocks,
                         subjectDayCount, classGroupDayCount, entries);
             }
@@ -652,10 +750,6 @@ public class SolverService {
 
     // ========================= ANÁLISE DE CONFLITO =========================
 
-    /**
-     * Analisa POR QUE uma aula não pode ser alocada, gerando um relatório
-     * detalhado com os motivos de conflito.
-     */
     private ConflictReason analyzeConflict(
             SchedulingUnit unit,
             Map<Long, List<TimeBlock>> classGroupBlocks,
@@ -669,39 +763,31 @@ public class SolverService {
         int blockedByUnavail = 0;
         Map<String, Integer> profConflictCounts = new HashMap<>();
 
-        for (Timeslot slot : unit.eligibleSlots) {
-            int day = slot.getDayOfWeek();
-            LocalTime start = slot.getStartTime();
-            LocalTime end = slot.getEndTime();
+        for (SlotSnap slot : unit.eligibleSlots) {
+            int day = slot.dayOfWeek();
+            LocalTime start = slot.startTime();
+            LocalTime end = slot.endTime();
 
-            // Conflito com turma?
-            List<TimeBlock> cgBlocks = classGroupBlocks.getOrDefault(
-                    unit.classGroup.getId(), List.of());
+            List<TimeBlock> cgBlocks = classGroupBlocks.getOrDefault(unit.classGroup.id(), List.of());
             boolean classBusy = cgBlocks.stream().anyMatch(b -> b.overlaps(day, start, end));
             if (classBusy) {
                 blockedByClass++;
                 continue;
             }
 
-            // Conflito com professor?
             boolean slotBusyByProf = false;
             boolean slotBusyByUnavail = false;
-            for (Professor prof : unit.professors) {
-                List<TimeBlock> pBlocks = professorBlocks.getOrDefault(
-                        prof.getId(), List.of());
-                boolean profBusy = pBlocks.stream().anyMatch(b -> b.overlaps(day, start, end));
-                if (profBusy) {
+            for (ProfSnap prof : unit.professors) {
+                List<TimeBlock> pBlocks = professorBlocks.getOrDefault(prof.id(), List.of());
+                if (pBlocks.stream().anyMatch(b -> b.overlaps(day, start, end))) {
                     slotBusyByProf = true;
-                    profConflictCounts.merge(prof.getName(), 1, Integer::sum);
+                    profConflictCounts.merge(prof.name(), 1, Integer::sum);
                 }
 
-                List<TimeBlock> pUnavail = unavailByProf.getOrDefault(
-                        prof.getId(), List.of());
-                boolean unavail = pUnavail.stream().anyMatch(b -> b.overlaps(day, start, end));
-                if (unavail) {
+                List<TimeBlock> pUnavail = unavailByProf.getOrDefault(prof.id(), List.of());
+                if (pUnavail.stream().anyMatch(u -> u.overlaps(day, start, end))) {
                     slotBusyByUnavail = true;
-                    profConflictCounts.merge(
-                            prof.getName() + " (indisponível)", 1, Integer::sum);
+                    profConflictCounts.merge(prof.name() + " (indisponível)", 1, Integer::sum);
                 }
             }
             if (slotBusyByProf) {
@@ -715,27 +801,25 @@ public class SolverService {
         if (blockedByClass > 0) {
             reasons.add(String.format(
                     "Turma '%s' ocupada em %d/%d slots",
-                    unit.classGroup.getName(), blockedByClass, totalSlots));
+                    unit.classGroup.name(), blockedByClass, totalSlots));
         }
         if (blockedByProf > 0) {
-            reasons.add(String.format(
-                    "Professor(es) ocupado(s) em %d slots", blockedByProf));
+            reasons.add(String.format("Professor(es) ocupado(s) em %d slots", blockedByProf));
             for (var e : profConflictCounts.entrySet()) {
                 reasons.add(String.format("  → %s: %d conflitos", e.getKey(), e.getValue()));
             }
         }
         if (blockedByUnavail > 0) {
-            reasons.add(String.format(
-                    "Indisponibilidade(s) bloqueiam %d slots", blockedByUnavail));
+            reasons.add(String.format("Indisponibilidade(s) bloqueiam %d slots", blockedByUnavail));
         }
         if (blockedByClass == 0 && blockedByProf == 0 && blockedByUnavail == 0) {
             reasons.add("Todos os slots já estão ocupados (capacidade esgotada)");
         }
 
         return new ConflictReason(
-                unit.demand.getSubject().getName(),
-                unit.classGroup.getName(),
-                unit.professors.stream().map(Professor::getName).toList(),
+                unit.subjectName,
+                unit.classGroup.name(),
+                unit.professors.stream().map(ProfSnap::name).toList(),
                 unit.isDouble,
                 reasons);
     }
@@ -743,34 +827,37 @@ public class SolverService {
     // ========================= CONFLICT CHECK =========================
 
     private boolean hasConflict(
-            Timeslot slot,
-            List<Professor> professors,
-            Long classGroupId,
+            SlotSnap slot,
+            List<ProfSnap> professors,
+            long classGroupId,
             Map<Long, List<TimeBlock>> classGroupBlocks,
             Map<Long, List<TimeBlock>> professorBlocks,
             Map<Long, List<TimeBlock>> unavailByProf) {
 
-        int day = slot.getDayOfWeek();
-        LocalTime start = slot.getStartTime();
-        LocalTime end = slot.getEndTime();
+        int day = slot.dayOfWeek();
+        LocalTime start = slot.startTime();
+        LocalTime end = slot.endTime();
 
         List<TimeBlock> cgBlocks = classGroupBlocks.getOrDefault(classGroupId, List.of());
         for (TimeBlock cb : cgBlocks) {
-            if (cb.overlaps(day, start, end))
+            if (cb.overlaps(day, start, end)) {
                 return true;
+            }
         }
 
-        for (Professor prof : professors) {
-            List<TimeBlock> blocks = professorBlocks.getOrDefault(prof.getId(), List.of());
+        for (ProfSnap prof : professors) {
+            List<TimeBlock> blocks = professorBlocks.getOrDefault(prof.id(), List.of());
             for (TimeBlock b : blocks) {
-                if (b.overlaps(day, start, end))
+                if (b.overlaps(day, start, end)) {
                     return true;
+                }
             }
 
-            List<TimeBlock> unavails = unavailByProf.getOrDefault(prof.getId(), List.of());
+            List<TimeBlock> unavails = unavailByProf.getOrDefault(prof.id(), List.of());
             for (TimeBlock u : unavails) {
-                if (u.overlaps(day, start, end))
+                if (u.overlaps(day, start, end)) {
                     return true;
+                }
             }
         }
 
@@ -780,44 +867,40 @@ public class SolverService {
     // ========================= SCORING COM PREFERÊNCIAS =========================
 
     private int scoreSlot(
-            Timeslot slot,
+            SlotSnap slot,
             SchedulingUnit unit,
             Map<String, Integer> subjectDayCount,
             Map<String, Integer> classGroupDayCount,
             Map<Long, List<TimeBlock>> professorBlocks,
             Map<Long, List<TimeBlock>> classGroupBlocks,
-            Map<Long, List<ProfessorPreference>> prefsByProf,
+            Map<Long, List<PrefSnap>> prefsByProf,
             Random rng) {
 
         int score = 0;
-        int day = slot.getDayOfWeek();
-        long cgId = unit.classGroup.getId();
-        long subjId = unit.demand.getSubject().getId();
+        int day = slot.dayOfWeek();
+        long cgId = unit.classGroup.id();
+        long subjId = unit.subjectId;
 
-        // HARD-ISH: Mesma matéria no mesmo dia — penalidade forte
         String subjDayKey = cgId + "-" + subjId + "-" + day;
         int existingSubjectOnDay = subjectDayCount.getOrDefault(subjDayKey, 0);
         score -= existingSubjectOnDay * 300;
 
-        // SOFT: Balancear aulas da turma entre os dias
         String cgDayKey = cgId + "-" + day;
         int totalOnDay = classGroupDayCount.getOrDefault(cgDayKey, 0);
         score -= totalOnDay * 50;
 
-        // SOFT: Minimizar "janelas" (buracos)
         List<TimeBlock> cgDayBlocks = classGroupBlocks.getOrDefault(cgId, List.of())
                 .stream().filter(b -> b.dayOfWeek() == day).toList();
         if (!cgDayBlocks.isEmpty()) {
-            boolean isAdjacent = cgDayBlocks.stream().anyMatch(b -> b.endTime().equals(slot.getStartTime())
-                    || b.startTime().equals(slot.getEndTime()));
+            boolean isAdjacent = cgDayBlocks.stream().anyMatch(b -> b.endTime().equals(slot.startTime())
+                    || b.startTime().equals(slot.endTime()));
             if (isAdjacent) {
                 score += 60;
             }
         }
 
-        // SOFT: Compactar agenda do professor e minimizar janelas ociosas no mesmo dia
-        for (Professor prof : unit.professors) {
-            List<TimeBlock> profBlocks = professorBlocks.getOrDefault(prof.getId(), List.of());
+        for (ProfSnap prof : unit.professors) {
+            List<TimeBlock> profBlocks = professorBlocks.getOrDefault(prof.id(), List.of());
             List<TimeBlock> profDayBlocks = profBlocks.stream()
                     .filter(b -> b.dayOfWeek() == day)
                     .toList();
@@ -825,18 +908,17 @@ public class SolverService {
             if (!profDayBlocks.isEmpty()) {
                 score += 25;
 
-                // Distância mínima efetiva (descontando intervalo de almoço 12:30-13:30) até outra aula do professor no mesmo dia
                 long minEffectiveGap = Long.MAX_VALUE;
                 long minRawGap = Long.MAX_VALUE;
                 for (TimeBlock b : profDayBlocks) {
                     long effGap;
                     long rawGap;
-                    if (!b.endTime().isAfter(slot.getStartTime())) {
-                        rawGap = java.time.Duration.between(b.endTime(), slot.getStartTime()).toMinutes();
-                        effGap = effectiveGapMinutes(b.endTime(), slot.getStartTime());
-                    } else if (!slot.getEndTime().isAfter(b.startTime())) {
-                        rawGap = java.time.Duration.between(slot.getEndTime(), b.startTime()).toMinutes();
-                        effGap = effectiveGapMinutes(slot.getEndTime(), b.startTime());
+                    if (!b.endTime().isAfter(slot.startTime())) {
+                        rawGap = Duration.between(b.endTime(), slot.startTime()).toMinutes();
+                        effGap = effectiveGapMinutes(b.endTime(), slot.startTime());
+                    } else if (!slot.endTime().isAfter(b.startTime())) {
+                        rawGap = Duration.between(slot.endTime(), b.startTime()).toMinutes();
+                        effGap = effectiveGapMinutes(slot.endTime(), b.startTime());
                     } else {
                         rawGap = 0;
                         effGap = 0;
@@ -847,13 +929,11 @@ public class SolverService {
                     }
                 }
 
-                // Adjacente direto, recreio (20 min) ou separado apenas pelo almoço (effGap == 0)
                 if (minRawGap <= 20) {
                     score += 75;
                 } else if (minEffectiveGap <= 20) {
                     score += 40;
                 } else if (minEffectiveGap >= 45) {
-                    // Penalizar criação de janelas ociosas reais no mesmo dia
                     int windowCount = Math.max(1, (int) Math.round(minEffectiveGap / 50.0));
                     score -= Math.min(180, windowCount * 45);
                 }
@@ -863,51 +943,46 @@ public class SolverService {
                 score -= 80;
             }
 
-            // ★ PREFERÊNCIAS DO PROFESSOR ★
-            List<ProfessorPreference> prefs = prefsByProf.getOrDefault(prof.getId(), List.of());
-            for (ProfessorPreference pref : prefs) {
+            List<PrefSnap> prefs = prefsByProf.getOrDefault(prof.id(), List.of());
+            for (PrefSnap pref : prefs) {
                 if (matchesPreference(pref, slot, subjId)) {
-                    int bonusMagnitude = pref.getWeight() * 50; // peso 1-10 → 50-500 pontos
-                    if (pref.getType() == PreferenceType.PREFERRED) {
+                    int bonusMagnitude = pref.weight() * 50;
+                    if (pref.type() == PreferenceType.PREFERRED) {
                         score += bonusMagnitude;
-                    } else { // AVOID
+                    } else {
                         score -= bonusMagnitude;
                     }
                 }
             }
         }
 
-        // SOFT: Preferir horários mais cedo
-        int minuteOfDay = slot.getStartTime().getHour() * 60 + slot.getStartTime().getMinute();
+        int minuteOfDay = slot.startTime().getHour() * 60 + slot.startTime().getMinute();
         score -= minuteOfDay / 30;
-
-        // ★ JITTER ALEATÓRIO ★ — garante grades diferentes a cada execução
-        score += rng.nextInt(61) - 30; // -30 a +30 aleatório
+        score += rng.nextInt(61) - 30;
 
         return score;
     }
 
     // ========================= FIND BEST SINGLE SLOT =========================
 
-    private Timeslot findBestSingleSlot(
+    private SlotSnap findBestSingleSlot(
             SchedulingUnit unit,
             Map<Long, List<TimeBlock>> classGroupBlocks,
             Map<Long, List<TimeBlock>> professorBlocks,
             Map<Long, List<TimeBlock>> unavailByProf,
-            Map<Long, List<ProfessorPreference>> prefsByProf,
+            Map<Long, List<PrefSnap>> prefsByProf,
             Map<String, Integer> subjectDayCount,
             Map<String, Integer> classGroupDayCount,
             Random rng) {
 
-        Timeslot bestSlot = null;
+        SlotSnap bestSlot = null;
         int bestScore = Integer.MIN_VALUE;
 
-        // Embaralhar slots para que empates sejam resolvidos aleatoriamente
-        List<Timeslot> shuffled = new ArrayList<>(unit.eligibleSlots);
+        List<SlotSnap> shuffled = new ArrayList<>(unit.eligibleSlots);
         Collections.shuffle(shuffled, rng);
 
-        for (Timeslot slot : shuffled) {
-            if (hasConflict(slot, unit.professors, unit.classGroup.getId(),
+        for (SlotSnap slot : shuffled) {
+            if (hasConflict(slot, unit.professors, unit.classGroup.id(),
                     classGroupBlocks, professorBlocks, unavailByProf)) {
                 continue;
             }
@@ -930,17 +1005,16 @@ public class SolverService {
             Map<Long, List<TimeBlock>> classGroupBlocks,
             Map<Long, List<TimeBlock>> professorBlocks,
             Map<Long, List<TimeBlock>> unavailByProf,
-            Map<Long, List<ProfessorPreference>> prefsByProf,
+            Map<Long, List<PrefSnap>> prefsByProf,
             Map<String, Integer> subjectDayCount,
             Map<String, Integer> classGroupDayCount,
             List<SlotPair> availablePairs,
-            List<ScheduleEntry> entries,
+            List<PlacedEntry> entries,
             Random rng) {
 
         SlotPair bestPair = null;
         int bestScore = Integer.MIN_VALUE;
 
-        // Embaralhar pares para variedade
         List<SlotPair> shuffledPairs = new ArrayList<>(availablePairs);
         Collections.shuffle(shuffledPairs, rng);
 
@@ -950,11 +1024,11 @@ public class SolverService {
                 continue;
             }
 
-            if (hasConflict(pair.first, unit.professors, unit.classGroup.getId(),
+            if (hasConflict(pair.first, unit.professors, unit.classGroup.id(),
                     classGroupBlocks, professorBlocks, unavailByProf)) {
                 continue;
             }
-            if (hasConflict(pair.second, unit.professors, unit.classGroup.getId(),
+            if (hasConflict(pair.second, unit.professors, unit.classGroup.id(),
                     classGroupBlocks, professorBlocks, unavailByProf)) {
                 continue;
             }
@@ -963,7 +1037,7 @@ public class SolverService {
                     professorBlocks, classGroupBlocks, prefsByProf, rng)
                     + scoreSlot(pair.second, unit, subjectDayCount, classGroupDayCount,
                             professorBlocks, classGroupBlocks, prefsByProf, rng)
-                    + 50; // Bônus por ser aula dupla
+                    + 50;
 
             if (score > bestScore) {
                 bestScore = score;
@@ -971,10 +1045,11 @@ public class SolverService {
             }
         }
 
-        if (bestPair == null)
+        if (bestPair == null) {
             return false;
+        }
 
-        for (Timeslot slot : List.of(bestPair.first, bestPair.second)) {
+        for (SlotSnap slot : List.of(bestPair.first, bestPair.second)) {
             placeEntry(slot, unit, classGroupBlocks, professorBlocks,
                     subjectDayCount, classGroupDayCount, entries);
         }
@@ -985,84 +1060,78 @@ public class SolverService {
     // ========================= PLACE / REMOVE =========================
 
     private void placeEntry(
-            Timeslot slot,
+            SlotSnap slot,
             SchedulingUnit unit,
             Map<Long, List<TimeBlock>> classGroupBlocks,
             Map<Long, List<TimeBlock>> professorBlocks,
             Map<String, Integer> subjectDayCount,
             Map<String, Integer> classGroupDayCount,
-            List<ScheduleEntry> entries) {
+            List<PlacedEntry> entries) {
 
-        ScheduleEntry entry = new ScheduleEntry();
-        entry.setTimeslot(slot);
-        entry.setClassGroup(unit.classGroup);
-        entry.setSubject(unit.demand.getSubject());
-        entry.setProfessors(new HashSet<>(unit.professors));
-        entries.add(entry);
+        entries.add(new PlacedEntry(
+                slot, unit.classGroup, unit.subjectId, unit.subjectName, unit.professors));
 
-        TimeBlock block = new TimeBlock(
-                slot.getDayOfWeek(), slot.getStartTime(), slot.getEndTime());
+        TimeBlock block = new TimeBlock(slot.dayOfWeek(), slot.startTime(), slot.endTime());
 
         classGroupBlocks
-                .computeIfAbsent(unit.classGroup.getId(), k -> new ArrayList<>())
+                .computeIfAbsent(unit.classGroup.id(), k -> new ArrayList<>())
                 .add(block);
 
-        for (Professor prof : unit.professors) {
+        for (ProfSnap prof : unit.professors) {
             professorBlocks
-                    .computeIfAbsent(prof.getId(), k -> new ArrayList<>())
+                    .computeIfAbsent(prof.id(), k -> new ArrayList<>())
                     .add(block);
         }
 
-        String subjDayKey = unit.classGroup.getId() + "-"
-                + unit.demand.getSubject().getId() + "-"
-                + slot.getDayOfWeek();
+        String subjDayKey = unit.classGroup.id() + "-" + unit.subjectId + "-" + slot.dayOfWeek();
         subjectDayCount.merge(subjDayKey, 1, Integer::sum);
 
-        String cgDayKey = unit.classGroup.getId() + "-" + slot.getDayOfWeek();
+        String cgDayKey = unit.classGroup.id() + "-" + slot.dayOfWeek();
         classGroupDayCount.merge(cgDayKey, 1, Integer::sum);
     }
 
     private void removeEntry(
-            ScheduleEntry entry,
+            PlacedEntry entry,
             Map<Long, List<TimeBlock>> classGroupBlocks,
             Map<Long, List<TimeBlock>> professorBlocks,
             Map<String, Integer> subjectDayCount,
             Map<String, Integer> classGroupDayCount,
-            List<ScheduleEntry> entries) {
+            List<PlacedEntry> entries) {
 
         entries.remove(entry);
 
-        Timeslot slot = entry.getTimeslot();
-        TimeBlock block = new TimeBlock(
-                slot.getDayOfWeek(), slot.getStartTime(), slot.getEndTime());
+        SlotSnap slot = entry.slot();
+        TimeBlock block = new TimeBlock(slot.dayOfWeek(), slot.startTime(), slot.endTime());
 
-        List<TimeBlock> cgBlocks = classGroupBlocks.get(entry.getClassGroup().getId());
-        if (cgBlocks != null)
+        List<TimeBlock> cgBlocks = classGroupBlocks.get(entry.classGroup().id());
+        if (cgBlocks != null) {
             cgBlocks.remove(block);
-
-        for (Professor prof : entry.getProfessors()) {
-            List<TimeBlock> pBlocks = professorBlocks.get(prof.getId());
-            if (pBlocks != null)
-                pBlocks.remove(block);
         }
 
-        String subjDayKey = entry.getClassGroup().getId() + "-"
-                + entry.getSubject().getId() + "-" + slot.getDayOfWeek();
+        for (ProfSnap prof : entry.professors()) {
+            List<TimeBlock> pBlocks = professorBlocks.get(prof.id());
+            if (pBlocks != null) {
+                pBlocks.remove(block);
+            }
+        }
+
+        String subjDayKey = entry.classGroup().id() + "-" + entry.subjectId() + "-" + slot.dayOfWeek();
         subjectDayCount.merge(subjDayKey, -1, Integer::sum);
 
-        String cgDayKey = entry.getClassGroup().getId() + "-" + slot.getDayOfWeek();
+        String cgDayKey = entry.classGroup().id() + "-" + slot.dayOfWeek();
         classGroupDayCount.merge(cgDayKey, -1, Integer::sum);
     }
 
     private void removeLastEntry(
-            List<ScheduleEntry> entries,
+            List<PlacedEntry> entries,
             Map<Long, List<TimeBlock>> classGroupBlocks,
             Map<Long, List<TimeBlock>> professorBlocks,
             Map<String, Integer> subjectDayCount,
             Map<String, Integer> classGroupDayCount) {
-        if (entries.isEmpty())
+        if (entries.isEmpty()) {
             return;
-        ScheduleEntry last = entries.getLast();
+        }
+        PlacedEntry last = entries.getLast();
         removeEntry(last, classGroupBlocks, professorBlocks,
                 subjectDayCount, classGroupDayCount, entries);
     }
@@ -1070,23 +1139,23 @@ public class SolverService {
     // ========================= PREFERENCE COUNTING =========================
 
     private int countPreferencesMatched(
-            List<ScheduleEntry> entries,
-            Map<Long, List<ProfessorPreference>> prefsByProf) {
-        Map<Long, List<ScheduleEntry>> entriesByProf = new HashMap<>();
-        for (ScheduleEntry entry : entries) {
-            for (Professor prof : entry.getProfessors()) {
-                entriesByProf.computeIfAbsent(prof.getId(), k -> new ArrayList<>()).add(entry);
+            List<PlacedEntry> entries,
+            Map<Long, List<PrefSnap>> prefsByProf) {
+        Map<Long, List<PlacedEntry>> entriesByProf = new HashMap<>();
+        for (PlacedEntry entry : entries) {
+            for (ProfSnap prof : entry.professors()) {
+                entriesByProf.computeIfAbsent(prof.id(), k -> new ArrayList<>()).add(entry);
             }
         }
 
         int satisfied = 0;
         for (var mapEntry : prefsByProf.entrySet()) {
-            List<ScheduleEntry> profEntries = entriesByProf.getOrDefault(mapEntry.getKey(), List.of());
-            for (ProfessorPreference pref : mapEntry.getValue()) {
+            List<PlacedEntry> profEntries = entriesByProf.getOrDefault(mapEntry.getKey(), List.of());
+            for (PrefSnap pref : mapEntry.getValue()) {
                 boolean hasMatch = profEntries.stream()
-                        .anyMatch(e -> matchesPreference(pref, e.getTimeslot(), e.getSubject().getId()));
-                if ((pref.getType() == PreferenceType.PREFERRED && hasMatch)
-                        || (pref.getType() == PreferenceType.AVOID && !hasMatch)) {
+                        .anyMatch(e -> matchesPreference(pref, e.slot(), e.subjectId()));
+                if ((pref.type() == PreferenceType.PREFERRED && hasMatch)
+                        || (pref.type() == PreferenceType.AVOID && !hasMatch)) {
                     satisfied++;
                 }
             }
@@ -1094,34 +1163,29 @@ public class SolverService {
         return satisfied;
     }
 
-    private boolean matchesPreference(ProfessorPreference pref, Timeslot slot, Long subjectId) {
-        boolean matchDay = pref.getDayOfWeek() == 0 || pref.getDayOfWeek() == slot.getDayOfWeek();
+    private boolean matchesPreference(PrefSnap pref, SlotSnap slot, long subjectId) {
+        boolean matchDay = pref.dayOfWeek() == 0 || pref.dayOfWeek() == slot.dayOfWeek();
         if (!matchDay) {
             return false;
         }
-        if (pref.getSubject() != null && !pref.getSubject().getId().equals(subjectId)) {
+        if (pref.subjectId() != null && pref.subjectId() != subjectId) {
             return false;
         }
-        if (pref.getStartTime() == null || pref.getEndTime() == null) {
+        if (pref.startTime() == null || pref.endTime() == null) {
             return true;
         }
-        return pref.getStartTime().isBefore(slot.getEndTime())
-                && pref.getEndTime().isAfter(slot.getStartTime());
+        return pref.startTime().isBefore(slot.endTime())
+                && pref.endTime().isAfter(slot.startTime());
     }
 
-    /**
-     * Conta quantos slots elegíveis estão realmente disponíveis
-     * (sem conflito de indisponibilidade) para uma unidade.
-     * Usado para MRV (Minimum Remaining Values) na ordenação.
-     */
     private int countAvailableSlots(SchedulingUnit unit, Map<Long, List<TimeBlock>> unavailByProf) {
         int count = 0;
-        for (Timeslot s : unit.eligibleSlots) {
+        for (SlotSnap s : unit.eligibleSlots) {
             boolean blocked = false;
-            for (Professor p : unit.professors) {
-                List<TimeBlock> unavails = unavailByProf.getOrDefault(p.getId(), List.of());
+            for (ProfSnap p : unit.professors) {
+                List<TimeBlock> unavails = unavailByProf.getOrDefault(p.id(), List.of());
                 for (TimeBlock u : unavails) {
-                    if (u.overlaps(s.getDayOfWeek(), s.getStartTime(), s.getEndTime())) {
+                    if (u.overlaps(s.dayOfWeek(), s.startTime(), s.endTime())) {
                         blocked = true;
                         break;
                     }
@@ -1135,62 +1199,63 @@ public class SolverService {
 
     // ========================= HELPERS =========================
 
-    private Map<Long, List<TimeBlock>> buildUnavailabilityMap(
-            List<ProfessorUnavailability> all) {
+    private Map<Long, List<TimeBlock>> buildUnavailabilityMap(List<UnavailSnap> all) {
         Map<Long, List<TimeBlock>> map = new HashMap<>();
-        for (ProfessorUnavailability u : all) {
-            long profId = u.getProfessor().getId();
-            if (u.getDayOfWeek() == 0) {
+        for (UnavailSnap u : all) {
+            long profId = u.professorId();
+            if (u.dayOfWeek() == 0) {
                 for (int day = 1; day <= 7; day++) {
                     map.computeIfAbsent(profId, k -> new ArrayList<>())
-                            .add(new TimeBlock(day, u.getStartTime(), u.getEndTime()));
+                            .add(new TimeBlock(day, u.startTime(), u.endTime()));
                 }
             } else {
                 map.computeIfAbsent(profId, k -> new ArrayList<>())
-                        .add(new TimeBlock(u.getDayOfWeek(), u.getStartTime(), u.getEndTime()));
+                        .add(new TimeBlock(u.dayOfWeek(), u.startTime(), u.endTime()));
             }
         }
         return map;
     }
 
     private UnitBuildResult buildSchedulingUnits(
-            List<Demand> allDemands,
-            Map<ShiftType, List<Timeslot>> timeslotsByShift) {
+            List<DemandSnap> allDemands,
+            Map<ShiftType, List<SlotSnap>> timeslotsByShift) {
         List<SchedulingUnit> units = new ArrayList<>();
         int skippedLessons = 0;
-        for (Demand demand : allDemands) {
-            int qty = demand.getQuantityPerWeek();
-            if (demand.getProfessors().isEmpty()) {
+        for (DemandSnap demand : allDemands) {
+            int qty = demand.quantityPerWeek();
+            if (demand.professors().isEmpty()) {
                 log.warn("Demanda #{} '{}' sem professores — ignorada ({} aulas)",
-                        demand.getId(), demand.getSubject().getName(), qty);
+                        demand.id(), demand.subjectName(), qty);
                 skippedLessons += qty;
                 continue;
             }
 
-            ClassGroup cg = demand.getSubject().getClassGroup();
-            List<Professor> profs = new ArrayList<>(demand.getProfessors());
-            List<Timeslot> eligible = timeslotsByShift.getOrDefault(
-                    cg.getShiftType(), List.of());
+            ClassSnap cg = demand.classGroup();
+            List<ProfSnap> profs = demand.professors();
+            List<SlotSnap> eligible = timeslotsByShift.getOrDefault(cg.shiftType(), List.of());
 
             if (eligible.isEmpty()) {
                 log.warn("Turma '{}' ({}) sem timeslots disponíveis ({} aulas ignoradas)",
-                        cg.getName(), cg.getShiftType(), qty);
+                        cg.name(), cg.shiftType(), qty);
                 skippedLessons += qty;
                 continue;
             }
 
-            if (demand.isAllowDoubleLesson() && qty >= 2) {
+            if (demand.allowDoubleLesson() && qty >= 2) {
                 int doubles = qty / 2;
                 int singles = qty % 2;
                 for (int i = 0; i < doubles; i++) {
-                    units.add(new SchedulingUnit(demand, cg, profs, eligible, true));
+                    units.add(new SchedulingUnit(
+                            demand.subjectId(), demand.subjectName(), cg, profs, eligible, true));
                 }
                 for (int i = 0; i < singles; i++) {
-                    units.add(new SchedulingUnit(demand, cg, profs, eligible, false));
+                    units.add(new SchedulingUnit(
+                            demand.subjectId(), demand.subjectName(), cg, profs, eligible, false));
                 }
             } else {
                 for (int i = 0; i < qty; i++) {
-                    units.add(new SchedulingUnit(demand, cg, profs, eligible, false));
+                    units.add(new SchedulingUnit(
+                            demand.subjectId(), demand.subjectName(), cg, profs, eligible, false));
                 }
             }
         }

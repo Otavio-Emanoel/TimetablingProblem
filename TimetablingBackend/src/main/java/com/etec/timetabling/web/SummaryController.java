@@ -1,6 +1,7 @@
 package com.etec.timetabling.web;
 
 import com.etec.timetabling.service.BackupService;
+import com.etec.timetabling.service.SolverCoordinatorService;
 import java.time.Instant;
 import java.util.List;
 import org.springframework.http.HttpStatus;
@@ -18,11 +19,11 @@ import org.springframework.web.server.ResponseStatusException;
 public class SummaryController {
 
     private final BackupService backupService;
-    private final SolverController solverController;
+    private final SolverCoordinatorService solverCoordinatorService;
 
-    public SummaryController(BackupService backupService, SolverController solverController) {
+    public SummaryController(BackupService backupService, SolverCoordinatorService solverCoordinatorService) {
         this.backupService = backupService;
-        this.solverController = solverController;
+        this.solverCoordinatorService = solverCoordinatorService;
     }
 
     @GetMapping("/health")
@@ -38,7 +39,7 @@ public class SummaryController {
     @DeleteMapping("/reset")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void resetAll() {
-        if (solverController.isRunning()) {
+        if (solverCoordinatorService.isRunning()) {
             throw new ResponseStatusException(
                 HttpStatus.CONFLICT,
                 "Nao e possivel limpar os dados enquanto o solver esta em execucao"
@@ -54,7 +55,7 @@ public class SummaryController {
 
     @PostMapping("/backup")
     public SummaryResponse importBackup(@RequestBody BackupPayload backup) {
-        if (solverController.isRunning()) {
+        if (solverCoordinatorService.isRunning()) {
             throw new ResponseStatusException(
                 HttpStatus.CONFLICT,
                 "Nao e possivel restaurar backup enquanto o solver esta em execucao"

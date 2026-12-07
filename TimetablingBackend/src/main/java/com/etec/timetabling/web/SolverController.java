@@ -1,16 +1,10 @@
 package com.etec.timetabling.web;
 
 import com.etec.timetabling.service.GradeService;
+import com.etec.timetabling.service.SolverCoordinatorService;
 import com.etec.timetabling.service.SolverDiagnosticsService;
 import com.etec.timetabling.service.SolverDiagnosticsService.DiagnosticReport;
-import com.etec.timetabling.service.SolverService;
-import java.time.Instant;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -21,29 +15,22 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/solver")
 public class SolverController {
 
-    private static final Logger log = LoggerFactory.getLogger(SolverController.class);
-
-    private final SolverService solverService;
+    private final SolverCoordinatorService solverCoordinatorService;
     private final SolverDiagnosticsService diagnosticsService;
     private final GradeService gradeService;
 
-    private final AtomicBoolean running = new AtomicBoolean(false);
-    private final AtomicReference<String> status = new AtomicReference<>("IDLE");
-    private final AtomicReference<SolverService.SolverResult> lastResult = new AtomicReference<>(null);
-    private final AtomicReference<String> errorMessage = new AtomicReference<>(null);
-
     public SolverController(
-        SolverService solverService,
+        SolverCoordinatorService solverCoordinatorService,
         SolverDiagnosticsService diagnosticsService,
         GradeService gradeService
     ) {
-        this.solverService = solverService;
+        this.solverCoordinatorService = solverCoordinatorService;
         this.diagnosticsService = diagnosticsService;
         this.gradeService = gradeService;
     }
 
     public boolean isRunning() {
-        return running.get();
+        return solverCoordinatorService.isRunning();
     }
 
     @GetMapping("/validar")
@@ -58,41 +45,17 @@ public class SolverController {
 
     @PostMapping("/iniciar")
     public SolverStatusResponse start() {
-        if (!running.compareAndSet(false, true)) {
-            return new SolverStatusResponse("RUNNING", Instant.now().toString(), null, null, "Solver já está rodando");
-        }
+        return solverCoordinatorService.start();
+    }
 
-        status.set("RUNNING");
-        lastResult.set(null);
-        errorMessage.set(null);
-
-        CompletableFuture.runAsync(() -> {
-            try {
-                log.info("--- SOLVER INICIADO EM BACKGROUND ---");
-                SolverService.SolverResult result = solverService.solve();
-                lastResult.set(result);
-                status.set("COMPLETED");
-                log.info("--- SOLVER FINALIZADO COM SUCESSO ---");
-            } catch (Exception e) {
-                log.error("Solver falhou com erro", e);
-                errorMessage.set("Falha ao processar a grade horaria. Verifique os dados cadastrados.");
-                status.set("ERROR");
-            } finally {
-                running.set(false);
-            }
-        });
-
-        return new SolverStatusResponse("STARTED", Instant.now().toString(), null, null, null);
+    @PostMapping("/cancelar")
+    public SolverStatusResponse cancel() {
+        return solverCoordinatorService.cancel();
     }
 
     @GetMapping("/status")
     public SolverStatusResponse status() {
-        SolverService.SolverResult result = lastResult.get();
-        Integer sch = result != null ? result.scheduled() : null;
-        Integer unsch = result != null ? result.unscheduled() : null;
-        String details = result != null ? result.details() : errorMessage.get();
-
-        return new SolverStatusResponse(status.get(), Instant.now().toString(), sch, unsch, details);
+        return solverCoordinatorService.getStatus();
     }
 
     @GetMapping("/grade/{classGroupId}")
@@ -121,7 +84,10 @@ public class SolverController {
         String timestamp,
         Integer scheduled,
         Integer unscheduled,
-        String details
+        String details,
+        int attempt,
+        int maxAttempts,
+        long elapsedMs
     ) {}
 
     public record GradeEntryResponse(
