@@ -108,21 +108,21 @@ export function ClassGradeTab({
   const selectedClassGroup = classGroups.find((g) => g.id === selectedClassGroupId) ?? null;
   const shiftType = selectedClassGroup?.shiftType ?? "REGULAR";
 
-  useEffect(() => {
+  const [prevClassGroupId, setPrevClassGroupId] = useState(selectedClassGroupId);
+  if (prevClassGroupId !== selectedClassGroupId) {
+    setPrevClassGroupId(selectedClassGroupId);
     setMovingSlot(null);
     setPreviewMap({});
     setHoveredTargetKey(null);
-  }, [selectedClassGroupId]);
+  }
 
   useEffect(() => {
-    if (!movingSlot) {
-      setPreviewMap({});
-      setHoveredTargetKey(null);
-      return;
-    }
+    if (!movingSlot) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setMovingSlot(null);
+        setPreviewMap({});
+        setHoveredTargetKey(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);

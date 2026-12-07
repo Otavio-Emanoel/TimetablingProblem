@@ -23,28 +23,31 @@ export function SeedPresetModal({ isOpen, onClose, onApply, isPending }: SeedPre
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
-    setLoading(true);
-    setError(null);
-    Actions.fetchSeedPresets()
-      .then((list) => {
+
+    const load = async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        const list = await Actions.fetchSeedPresets();
         if (cancelled) return;
         setPresets(list);
-        if (list.length > 0 && !list.some((p) => p.id === selectedId)) {
-          setSelectedId(list[0].id);
+        if (list.length > 0) {
+          setSelectedId((prev) => (list.some((p) => p.id === prev) ? prev : list[0].id));
         }
-      })
-      .catch((err: unknown) => {
+      } catch (err: unknown) {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : "Erro ao carregar presets");
         }
-      })
-      .finally(() => {
+      } finally {
         if (!cancelled) setLoading(false);
-      });
+      }
+    };
+
+    void Promise.resolve().then(load);
     return () => {
       cancelled = true;
     };
-  }, [isOpen, selectedId]);
+  }, [isOpen]);
 
   return (
     <Modal
