@@ -40,6 +40,11 @@ public class ExportController {
         return toResponse(exportService.exportProfessorGradePdf(professorId));
     }
 
+    @GetMapping("/pdf/professores")
+    public ResponseEntity<byte[]> exportAllProfessorsPdf() {
+        return toResponse(exportService.exportAllProfessorsPdf());
+    }
+
     @GetMapping("/csv/turma/{classGroupId}")
     public ResponseEntity<byte[]> exportClassCsv(@PathVariable Long classGroupId) {
         return toResponse(exportService.exportClassGradeCsv(classGroupId));

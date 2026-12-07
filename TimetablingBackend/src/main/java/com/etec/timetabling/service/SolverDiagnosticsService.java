@@ -91,13 +91,6 @@ public class SolverDiagnosticsService {
             }
         }
 
-        long classGroupsWithDemands = demands.stream()
-            .map(d -> d.getSubject().getClassGroup().getId())
-            .distinct()
-            .count();
-        warnings.add(0, String.format("%d turmas com demandas, %d aulas totais.",
-            classGroupsWithDemands, totalLessons));
-
         return new ValidationResponse(
             deepReport.feasible(),
             totalLessons,
@@ -193,11 +186,11 @@ public class SolverDiagnosticsService {
 
         long demandsWithoutProf = demands.stream().filter(d -> d.getProfessors().isEmpty()).count();
         if (demandsWithoutProf > 0) {
-            issues.add(new DiagnosticIssue("WARNING", "DEMAND_SETUP", "Demandas",
+            issues.add(new DiagnosticIssue("ERROR", "DEMAND_SETUP", "Demandas",
                 String.format("%d demanda(s) sem professor(es) atribuído(s).", demandsWithoutProf)));
         }
 
-        // 3. Carga horária docente vs janelas livres considerando indisponibilidades
+        // 3. Carga horária docente vs janelas livres considerando indisponibilidades e sobreposição entre turnos
         for (var entry : demandsByProfessor.entrySet()) {
             Long profId = entry.getKey();
             Professor prof = profMap.get(profId);
@@ -209,17 +202,18 @@ public class SolverDiagnosticsService {
                 .map(d -> d.getSubject().getClassGroup().getShiftType())
                 .collect(Collectors.toSet());
 
-            Set<String> availableTimeWindows = new HashSet<>();
-            for (Timeslot slot : timeslots) {
-                if (profShifts.contains(slot.getShiftType()) && !isBlocked(slot, blocks)) {
-                    availableTimeWindows.add(timeWindowKey(slot));
-                }
-            }
+            List<Timeslot> freeCandidateSlots = timeslots.stream()
+                .filter(slot -> profShifts.contains(slot.getShiftType()) && !isBlocked(slot, blocks))
+                .sorted(java.util.Comparator.comparingInt(Timeslot::getDayOfWeek)
+                    .thenComparing(Timeslot::getStartTime))
+                .toList();
 
-            if (totalLoad > availableTimeWindows.size()) {
+            int nonOverlappingCapacity = countNonOverlappingSlots(freeCandidateSlots);
+
+            if (totalLoad > nonOverlappingCapacity) {
                 issues.add(new DiagnosticIssue("ERROR", "PROFESSOR_OVERLOAD", prof.getName(), String.format(
                     "Professor %s: %d aulas atribuídas, mas apenas %d janelas livres considerando bloqueios.",
-                    prof.getName(), totalLoad, availableTimeWindows.size())));
+                    prof.getName(), totalLoad, nonOverlappingCapacity)));
             }
         }
 
@@ -276,8 +270,21 @@ public class SolverDiagnosticsService {
         return false;
     }
 
-    private String timeWindowKey(Timeslot slot) {
-        return slot.getDayOfWeek() + "|" + slot.getStartTime() + "|" + slot.getEndTime();
+    private int countNonOverlappingSlots(List<Timeslot> sortedSlots) {
+        int count = 0;
+        Map<Integer, java.time.LocalTime> lastEndByDay = new HashMap<>();
+        List<Timeslot> byEnd = sortedSlots.stream()
+            .sorted(java.util.Comparator.comparingInt(Timeslot::getDayOfWeek)
+                .thenComparing(Timeslot::getEndTime))
+            .toList();
+        for (Timeslot slot : byEnd) {
+            java.time.LocalTime lastEnd = lastEndByDay.get(slot.getDayOfWeek());
+            if (lastEnd == null || !slot.getStartTime().isBefore(lastEnd)) {
+                count++;
+                lastEndByDay.put(slot.getDayOfWeek(), slot.getEndTime());
+            }
+        }
+        return count;
     }
 }
 

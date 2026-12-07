@@ -28,7 +28,10 @@ public class SummaryController {
 
     @GetMapping("/health")
     public HealthResponse health() {
-        return new HealthResponse("ok", Instant.now().toString());
+        if (!backupService.isDatabaseHealthy()) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Banco de dados indisponivel");
+        }
+        return new HealthResponse("ok", "UP", Instant.now().toString());
     }
 
     @GetMapping("/summary")
@@ -64,7 +67,7 @@ public class SummaryController {
         return backupService.importBackup(backup);
     }
 
-    public record HealthResponse(String status, String timestamp) {
+    public record HealthResponse(String status, String database, String timestamp) {
     }
 
     public record SummaryResponse(
@@ -86,7 +89,7 @@ public class SummaryController {
     public record DemandBackup(String subjectName, String classGroupName, List<String> professors, int quantityPerWeek, boolean allowDoubleLesson) {}
     public record UnavailabilityBackup(String professorName, int dayOfWeek, String startTime, String endTime) {}
     public record PreferenceBackup(String professorName, String subjectName, String classGroupName, int dayOfWeek, String startTime, String endTime, int weight, String type) {}
-    public record ScheduleEntryBackup(String classGroupName, String subjectName, int dayOfWeek, String startTime, String endTime, String shiftType, List<String> professors) {}
+    public record ScheduleEntryBackup(String classGroupName, String subjectName, int dayOfWeek, String startTime, String endTime, String shiftType, List<String> professors, Boolean locked) {}
 
     public record BackupPayload(
         String exportedAt,

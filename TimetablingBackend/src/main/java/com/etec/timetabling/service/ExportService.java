@@ -27,13 +27,16 @@ import com.lowagie.text.pdf.PdfWriter;
 import java.awt.Color;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -63,6 +66,8 @@ public class ExportService {
     private static final Color TITLE_COLOR = new Color(15, 23, 42);
     private static final Color MUTED_COLOR = new Color(100, 116, 139);
     private static final Color GRID_BORDER = new Color(203, 213, 225);
+    private static final Color CONFLICT_BORDER = new Color(220, 38, 38);
+    private static final Color CONFLICT_FILL = new Color(254, 226, 226);
 
     private final ClassGroupRepository classGroupRepository;
     private final ProfessorRepository professorRepository;
@@ -164,6 +169,37 @@ public class ExportService {
 
         String safeName = sanitizeFilename(professor.getName());
         return new ExportedDocument(bytes, "grade-prof-" + safeName + ".pdf", "application/pdf");
+    }
+
+    /**
+     * Gera PDF multi-página com a agenda individual de todos os professores cadastrados.
+     */
+    @Transactional(readOnly = true)
+    public ExportedDocument exportAllProfessorsPdf() {
+        List<Professor> professors = professorRepository.findAllByOrderByNameAsc();
+        if (professors.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Nenhum professor cadastrado para exportar");
+        }
+
+        List<Timeslot> allTimeslots = timeslotRepository.findAllByOrderByShiftTypeAscDayOfWeekAscStartTimeAsc();
+        Map<Long, List<ScheduleEntry>> entriesByProf = new LinkedHashMap<>();
+        for (ScheduleEntry entry : scheduleEntryRepository.findAll()) {
+            for (Professor p : entry.getProfessors()) {
+                entriesByProf.computeIfAbsent(p.getId(), k -> new ArrayList<>()).add(entry);
+            }
+        }
+
+        byte[] bytes = renderPdfDocument(document -> {
+            for (int i = 0; i < professors.size(); i++) {
+                if (i > 0) {
+                    document.newPage();
+                }
+                Professor prof = professors.get(i);
+                renderProfessorPage(document, prof, entriesByProf.getOrDefault(prof.getId(), List.of()), allTimeslots);
+            }
+        });
+
+        return new ExportedDocument(bytes, "grade-etec-todos-professores.pdf", "application/pdf");
     }
 
     /**
@@ -303,7 +339,8 @@ public class ExportService {
         List<Timeslot> shiftTimeslots
     ) throws DocumentException {
         Set<TimeWindow> windows = collectTimeWindows(shiftTimeslots, entries);
-        int totalSlots = Math.max(windows.size() * WEEKDAYS.length, entries.size());
+        List<Integer> activeDays = collectActiveDays(shiftTimeslots, entries);
+        int totalSlots = Math.max(shiftTimeslots.size(), entries.size());
         int freeSlots = Math.max(0, totalSlots - entries.size());
 
         String subtitle = String.format(
@@ -315,8 +352,8 @@ public class ExportService {
         );
         addHeaderBlock(document, "Grade Horária — Turma " + classGroup.getName(), subtitle);
 
-        Map<String, ScheduleEntry> lookup = buildLookup(entries);
-        renderScheduleGrid(document, windows, lookup, false);
+        Map<String, List<ScheduleEntry>> lookup = buildLookup(entries);
+        renderScheduleGrid(document, windows, activeDays, lookup, false);
         addLegendBar(document);
     }
 
@@ -329,11 +366,20 @@ public class ExportService {
         Set<ShiftType> activeShifts = entries.stream()
             .map(e -> e.getTimeslot().getShiftType())
             .collect(Collectors.toSet());
-        List<Timeslot> relevantSlots = activeShifts.isEmpty()
-            ? allTimeslots.stream().filter(t -> t.getShiftType() == ShiftType.INTEGRAL).toList()
-            : allTimeslots.stream().filter(t -> activeShifts.contains(t.getShiftType())).toList();
+        List<Timeslot> relevantSlots;
+        if (activeShifts.isEmpty()) {
+            List<Timeslot> integralSlots = allTimeslots.stream()
+                .filter(t -> t.getShiftType() == ShiftType.INTEGRAL)
+                .toList();
+            relevantSlots = integralSlots.isEmpty() ? allTimeslots : integralSlots;
+        } else {
+            relevantSlots = allTimeslots.stream()
+                .filter(t -> activeShifts.contains(t.getShiftType()))
+                .toList();
+        }
 
         Set<TimeWindow> windows = collectTimeWindows(relevantSlots, entries);
+        List<Integer> activeDays = collectActiveDays(relevantSlots, entries);
         long distinctClasses = entries.stream()
             .map(e -> e.getClassGroup().getName())
             .distinct()
@@ -347,8 +393,8 @@ public class ExportService {
         );
         addHeaderBlock(document, "Grade Individual — " + professor.getName(), subtitle);
 
-        Map<String, ScheduleEntry> lookup = buildLookup(entries);
-        renderScheduleGrid(document, windows, lookup, true);
+        Map<String, List<ScheduleEntry>> lookup = buildLookup(entries);
+        renderScheduleGrid(document, windows, activeDays, lookup, true);
         addLegendBar(document);
     }
 
@@ -371,17 +417,25 @@ public class ExportService {
     private void renderScheduleGrid(
         Document document,
         Set<TimeWindow> windows,
-        Map<String, ScheduleEntry> lookup,
+        List<Integer> activeDays,
+        Map<String, List<ScheduleEntry>> lookup,
         boolean showClassGroupInsteadOfProfessors
     ) throws DocumentException {
-        PdfPTable table = new PdfPTable(new float[]{11.5f, 17.7f, 17.7f, 17.7f, 17.7f, 17.7f});
+        int colsCount = 1 + activeDays.size();
+        float[] widths = new float[colsCount];
+        widths[0] = 11.5f;
+        float dayWidth = (100f - widths[0]) / Math.max(1, activeDays.size());
+        for (int i = 1; i < colsCount; i++) {
+            widths[i] = dayWidth;
+        }
+        PdfPTable table = new PdfPTable(widths);
         table.setWidthPercentage(100f);
         table.setSpacingAfter(6f);
 
         Font headerFont = new Font(Font.HELVETICA, 8.2f, Font.BOLD, Color.WHITE);
         table.addCell(createHeaderCell("Horário", headerFont));
-        for (String dayLabel : WEEKDAY_LABELS) {
-            table.addCell(createHeaderCell(dayLabel, headerFont));
+        for (int day : activeDays) {
+            table.addCell(createHeaderCell(weekdayLabel(day), headerFont));
         }
 
         int rowCount = Math.max(windows.size(), 1);
@@ -392,7 +446,7 @@ public class ExportService {
 
         if (windows.isEmpty()) {
             PdfPCell emptyNotice = new PdfPCell(new Phrase("Nenhum horário cadastrado.", new Font(Font.HELVETICA, 9f, Font.ITALIC, MUTED_COLOR)));
-            emptyNotice.setColspan(6);
+            emptyNotice.setColspan(colsCount);
             emptyNotice.setHorizontalAlignment(Element.ALIGN_CENTER);
             emptyNotice.setVerticalAlignment(Element.ALIGN_MIDDLE);
             emptyNotice.setMinimumHeight(48f);
@@ -414,10 +468,10 @@ public class ExportService {
             timeCell.setPadding(3f);
             table.addCell(timeCell);
 
-            for (int day : WEEKDAYS) {
-                ScheduleEntry entry = lookup.get(slotKey(day, window.start(), window.end()));
+            for (int day : activeDays) {
+                List<ScheduleEntry> cellEntries = lookup.getOrDefault(slotKey(day, window.start(), window.end()), List.of());
                 table.addCell(createEntryCell(
-                    entry,
+                    cellEntries,
                     rowHeight,
                     primarySize,
                     secondarySize,
@@ -441,13 +495,13 @@ public class ExportService {
     }
 
     private PdfPCell createEntryCell(
-        ScheduleEntry entry,
+        List<ScheduleEntry> cellEntries,
         float rowHeight,
         float primarySize,
         float secondarySize,
         boolean showClassGroupInsteadOfProfessors
     ) {
-        if (entry == null) {
+        if (cellEntries == null || cellEntries.isEmpty()) {
             SubjectAreaTheme emptyTheme = SubjectAreaTheme.VAGO;
             Font emptyFont = new Font(Font.HELVETICA, primarySize, Font.ITALIC, emptyTheme.getTextColor());
             PdfPCell cell = new PdfPCell(new Phrase("Vago", emptyFont));
@@ -461,29 +515,39 @@ public class ExportService {
             return cell;
         }
 
-        SubjectAreaTheme theme = SubjectAreaTheme.classify(entry.getSubject().getName());
-        Font titleFont = new Font(Font.HELVETICA, primarySize, Font.BOLD, theme.getTextColor());
-        Font subFont = new Font(Font.HELVETICA, secondarySize, Font.NORMAL, theme.getSubtextColor());
-
-        String primaryLine = entry.getSubject().getName();
-        String secondaryLine = showClassGroupInsteadOfProfessors
-            ? "Turma " + entry.getClassGroup().getName()
-            : formatProfessors(entry.getProfessors());
+        boolean hasConflict = cellEntries.size() > 1;
+        ScheduleEntry primary = cellEntries.get(0);
+        SubjectAreaTheme theme = SubjectAreaTheme.classify(primary.getSubject().getName());
+        Color titleColor = hasConflict ? CONFLICT_BORDER : theme.getTextColor();
+        Color subColor = hasConflict ? CONFLICT_BORDER : theme.getSubtextColor();
+        Font titleFont = new Font(Font.HELVETICA, primarySize, Font.BOLD, titleColor);
+        Font subFont = new Font(Font.HELVETICA, secondarySize, Font.NORMAL, subColor);
 
         Paragraph content = new Paragraph();
         content.setAlignment(Element.ALIGN_CENTER);
         content.setLeading(primarySize + 1.8f);
-        content.add(new Chunk(primaryLine, titleFont));
-        if (!secondaryLine.isBlank()) {
-            content.add(Chunk.NEWLINE);
-            content.add(new Chunk(secondaryLine, subFont));
+
+        for (int idx = 0; idx < cellEntries.size(); idx++) {
+            if (idx > 0) {
+                content.add(Chunk.NEWLINE);
+            }
+            ScheduleEntry entry = cellEntries.get(idx);
+            String primaryLine = entry.getSubject().getName();
+            String secondaryLine = showClassGroupInsteadOfProfessors
+                ? "Turma " + entry.getClassGroup().getName()
+                : formatProfessors(entry.getProfessors());
+            content.add(new Chunk(primaryLine, titleFont));
+            if (!secondaryLine.isBlank()) {
+                content.add(Chunk.NEWLINE);
+                content.add(new Chunk(secondaryLine, subFont));
+            }
         }
 
         PdfPCell cell = new PdfPCell();
         cell.addElement(content);
-        cell.setBackgroundColor(theme.getFillColor());
-        cell.setBorderColor(theme.getBorderColor());
-        cell.setBorderWidth(0.9f);
+        cell.setBackgroundColor(hasConflict ? CONFLICT_FILL : theme.getFillColor());
+        cell.setBorderColor(hasConflict ? CONFLICT_BORDER : theme.getBorderColor());
+        cell.setBorderWidth(hasConflict ? 1.3f : 0.9f);
         cell.setVerticalAlignment(Element.ALIGN_MIDDLE);
         cell.setHorizontalAlignment(Element.ALIGN_CENTER);
         cell.setMinimumHeight(rowHeight);
@@ -554,11 +618,31 @@ public class ExportService {
         return windows;
     }
 
-    private Map<String, ScheduleEntry> buildLookup(List<ScheduleEntry> entries) {
-        Map<String, ScheduleEntry> lookup = new LinkedHashMap<>();
+    private List<Integer> collectActiveDays(List<Timeslot> baseSlots, List<ScheduleEntry> entries) {
+        Set<Integer> days = new TreeSet<>();
+        for (int day : WEEKDAYS) {
+            days.add(day);
+        }
+        for (Timeslot slot : baseSlots) {
+            if (slot.getDayOfWeek() >= 1 && slot.getDayOfWeek() <= 7) {
+                days.add(slot.getDayOfWeek());
+            }
+        }
+        for (ScheduleEntry entry : entries) {
+            int d = entry.getTimeslot().getDayOfWeek();
+            if (d >= 1 && d <= 7) {
+                days.add(d);
+            }
+        }
+        return new ArrayList<>(days);
+    }
+
+    private Map<String, List<ScheduleEntry>> buildLookup(List<ScheduleEntry> entries) {
+        Map<String, List<ScheduleEntry>> lookup = new LinkedHashMap<>();
         for (ScheduleEntry entry : entries) {
             Timeslot slot = entry.getTimeslot();
-            lookup.putIfAbsent(slotKey(slot.getDayOfWeek(), slot.getStartTime(), slot.getEndTime()), entry);
+            lookup.computeIfAbsent(slotKey(slot.getDayOfWeek(), slot.getStartTime(), slot.getEndTime()), k -> new ArrayList<>())
+                .add(entry);
         }
         return lookup;
     }
@@ -620,8 +704,10 @@ public class ExportService {
     }
 
     private String sanitizeFilename(String input) {
-        String base = (input == null ? "export" : input)
-            .toLowerCase()
+        String normalized = Normalizer.normalize(input == null ? "export" : input, Normalizer.Form.NFD)
+            .replaceAll("\\p{InCombiningDiacriticalMarks}+", "");
+        String base = normalized
+            .toLowerCase(Locale.ROOT)
             .replaceAll("[^a-z0-9\\-_]+", "-")
             .replaceAll("^-+|-+$", "");
         return base.isBlank() ? "export" : base;

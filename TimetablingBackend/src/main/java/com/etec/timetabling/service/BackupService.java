@@ -85,6 +85,16 @@ public class BackupService {
     }
 
     @Transactional(readOnly = true)
+    public boolean isDatabaseHealthy() {
+        try {
+            professorRepository.count();
+            return true;
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    @Transactional(readOnly = true)
     public SummaryResponse getSummary() {
         return new SummaryResponse(
             timeslotRepository.count(),
@@ -162,7 +172,8 @@ public class BackupService {
                 e.getTimeslot().getStartTime().toString(),
                 e.getTimeslot().getEndTime().toString(),
                 e.getTimeslot().getShiftType().name(),
-                e.getProfessors().stream().map(Professor::getName).sorted().toList()
+                e.getProfessors().stream().map(Professor::getName).sorted().toList(),
+                e.isLocked()
             ))
             .toList();
 
@@ -205,15 +216,27 @@ public class BackupService {
     }
 
     private void validatePayloadBeforeRestore(BackupPayload backup) {
+        Set<String> knownProfessors = new HashSet<>();
+        if (backup.professors() != null) {
+            for (String p : backup.professors()) {
+                if (p != null && !p.isBlank()) {
+                    knownProfessors.add(p.trim().toUpperCase(Locale.ROOT));
+                }
+            }
+        }
+
+        Map<String, ShiftType> knownClasses = new HashMap<>();
         if (backup.classGroups() != null) {
             for (ClassGroupBackup cg : backup.classGroups()) {
                 if (cg == null || cg.name() == null || cg.name().isBlank()) {
                     continue;
                 }
-                parseShiftType(cg.shiftType(), "Turno invalido na turma " + cg.name());
+                ShiftType shift = parseShiftType(cg.shiftType(), "Turno invalido na turma " + cg.name());
+                knownClasses.put(cg.name().trim().toUpperCase(Locale.ROOT), shift);
             }
         }
 
+        Set<String> knownTimeslots = new HashSet<>();
         if (backup.timeslots() != null) {
             for (TimeslotBackup ts : backup.timeslots()) {
                 if (ts == null) {
@@ -225,20 +248,70 @@ public class BackupService {
                 if (!st.isBefore(et)) {
                     throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Timeslot com horario inicial >= final");
                 }
-                parseShiftType(ts.shiftType(), "Turno invalido no timeslot");
+                ShiftType shift = parseShiftType(ts.shiftType(), "Turno invalido no timeslot");
+                knownTimeslots.add(ts.dayOfWeek() + "|" + st + "|" + et + "|" + shift);
             }
         }
 
+        Set<String> knownSubjects = new HashSet<>();
+        if (backup.subjects() != null) {
+            for (SubjectBackup s : backup.subjects()) {
+                if (s == null || s.name() == null || s.name().isBlank()
+                        || s.classGroupName() == null || s.classGroupName().isBlank()) {
+                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Materia com nome ou turma em branco no backup");
+                }
+                String classKey = s.classGroupName().trim().toUpperCase(Locale.ROOT);
+                if (!knownClasses.containsKey(classKey)) {
+                    throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Materia '" + s.name() + "' referencia turma inexistente: " + s.classGroupName()
+                    );
+                }
+                knownSubjects.add(subjectKey(s.classGroupName(), s.name()));
+            }
+        }
+
+        Set<String> demandSubjects = new HashSet<>();
         if (backup.demands() != null) {
             for (DemandBackup d : backup.demands()) {
                 if (d == null) {
                     continue;
+                }
+                if (d.subjectName() == null || d.classGroupName() == null) {
+                    throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Demanda sem materia ou turma no backup");
                 }
                 if (d.quantityPerWeek() < 1 || d.quantityPerWeek() > 40) {
                     throw new ResponseStatusException(
                         HttpStatus.BAD_REQUEST,
                         "quantityPerWeek deve estar entre 1 e 40 na demanda"
                     );
+                }
+                String subjKey = subjectKey(d.classGroupName(), d.subjectName());
+                if (!knownSubjects.contains(subjKey)) {
+                    throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Demanda referencia materia inexistente: " + d.subjectName() + " (" + d.classGroupName() + ")"
+                    );
+                }
+                if (!demandSubjects.add(subjKey)) {
+                    throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Demanda duplicada para materia: " + d.subjectName() + " (" + d.classGroupName() + ")"
+                    );
+                }
+                if (d.professors() == null || d.professors().isEmpty()) {
+                    throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Demanda sem professores no backup: " + d.subjectName()
+                    );
+                }
+                for (String profName : d.professors()) {
+                    if (profName == null || !knownProfessors.contains(profName.trim().toUpperCase(Locale.ROOT))) {
+                        throw new ResponseStatusException(
+                            HttpStatus.BAD_REQUEST,
+                            "Demanda referencia professor inexistente: " + profName
+                        );
+                    }
                 }
             }
         }
@@ -247,6 +320,12 @@ public class BackupService {
             for (UnavailabilityBackup u : backup.unavailabilities()) {
                 if (u == null || u.professorName() == null) {
                     continue;
+                }
+                if (!knownProfessors.contains(u.professorName().trim().toUpperCase(Locale.ROOT))) {
+                    throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Indisponibilidade referencia professor inexistente: " + u.professorName()
+                    );
                 }
                 validateDayOfWeek(u.dayOfWeek(), 0, 7, "Dia da semana invalido na indisponibilidade");
                 LocalTime st = parseTime(u.startTime(), "Horario inicial invalido na indisponibilidade");
@@ -261,6 +340,21 @@ public class BackupService {
             for (PreferenceBackup p : backup.preferences()) {
                 if (p == null || p.professorName() == null) {
                     continue;
+                }
+                if (!knownProfessors.contains(p.professorName().trim().toUpperCase(Locale.ROOT))) {
+                    throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Preferencia referencia professor inexistente: " + p.professorName()
+                    );
+                }
+                if (p.subjectName() != null && !p.subjectName().isBlank()) {
+                    if (p.classGroupName() == null || p.classGroupName().isBlank()
+                            || !knownSubjects.contains(subjectKey(p.classGroupName(), p.subjectName()))) {
+                        throw new ResponseStatusException(
+                            HttpStatus.BAD_REQUEST,
+                            "Preferencia referencia materia inexistente: " + p.subjectName()
+                        );
+                    }
                 }
                 validateDayOfWeek(p.dayOfWeek(), 0, 7, "Dia da semana invalido na preferencia");
                 if (p.weight() < 1 || p.weight() > 10) {
@@ -282,10 +376,25 @@ public class BackupService {
             }
         }
 
+        Set<String> classTimeslotOccupancy = new HashSet<>();
         if (backup.scheduleEntries() != null) {
             for (ScheduleEntryBackup e : backup.scheduleEntries()) {
                 if (e == null || e.classGroupName() == null || e.subjectName() == null) {
                     continue;
+                }
+                String classKey = e.classGroupName().trim().toUpperCase(Locale.ROOT);
+                ShiftType classShift = knownClasses.get(classKey);
+                if (classShift == null) {
+                    throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Entrada da grade referencia turma inexistente: " + e.classGroupName()
+                    );
+                }
+                if (!knownSubjects.contains(subjectKey(e.classGroupName(), e.subjectName()))) {
+                    throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Entrada da grade referencia materia inexistente: " + e.subjectName()
+                    );
                 }
                 validateDayOfWeek(e.dayOfWeek(), 1, 7, "Dia da semana invalido na entrada da grade");
                 LocalTime st = parseTime(e.startTime(), "Horario inicial invalido na entrada da grade");
@@ -293,7 +402,41 @@ public class BackupService {
                 if (!st.isBefore(et)) {
                     throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Entrada da grade com horario inicial >= final");
                 }
-                parseShiftType(e.shiftType(), "Turno invalido na entrada da grade");
+                ShiftType entryShift = parseShiftType(e.shiftType(), "Turno invalido na entrada da grade");
+                if (entryShift != classShift) {
+                    throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Entrada da grade com turno incompativel com a turma " + e.classGroupName()
+                    );
+                }
+                String slotKey = e.dayOfWeek() + "|" + st + "|" + et + "|" + entryShift;
+                if (!knownTimeslots.contains(slotKey)) {
+                    throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Entrada da grade referencia timeslot inexistente"
+                    );
+                }
+                String occKey = classKey + "|" + slotKey;
+                if (!classTimeslotOccupancy.add(occKey)) {
+                    throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Entrada duplicada na grade para turma " + e.classGroupName() + " no mesmo horario"
+                    );
+                }
+                if (e.professors() == null || e.professors().isEmpty()) {
+                    throw new ResponseStatusException(
+                        HttpStatus.BAD_REQUEST,
+                        "Entrada da grade sem professores"
+                    );
+                }
+                for (String profName : e.professors()) {
+                    if (profName == null || !knownProfessors.contains(profName.trim().toUpperCase(Locale.ROOT))) {
+                        throw new ResponseStatusException(
+                            HttpStatus.BAD_REQUEST,
+                            "Entrada da grade referencia professor inexistente: " + profName
+                        );
+                    }
+                }
             }
         }
     }
@@ -525,6 +668,7 @@ public class BackupService {
             entry.setSubject(s);
             entry.setTimeslot(ts);
             entry.setProfessors(resolveProfessors(eDto.professors(), profByName));
+            entry.setLocked(Boolean.TRUE.equals(eDto.locked()));
             scheduleEntryRepository.save(entry);
         }
     }
